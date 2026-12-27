@@ -32,7 +32,9 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import names  # noqa: E402
 from memlib import (  # noqa: E402
+    inert,
     HALF_LIFE_DAYS, TYPE_WEIGHT, MemoryLock,
     connect, doc_kind, get_meta, read_doc, set_meta, split_sections, split_updates,
     walk_memory,
@@ -117,8 +119,8 @@ def store_signature():
 INDEX_FORMAT = "5"          # bump when chunking or the columns change
 
 
-def _doc_sig(mtime, size, enriched_at):
-    return "%s|%.3f|%d|%.3f" % (INDEX_FORMAT, mtime, size, enriched_at or 0)
+def _doc_sig(mtime, size, enriched_at, named=""):
+    return "%s%s|%.3f|%d|%.3f" % (INDEX_FORMAT, named, mtime, size, enriched_at or 0)
 
 
 NOTED_RE = re.compile(
@@ -152,7 +154,9 @@ def files_named(raw, rel):
 def build_index(force=False, verbose=False):
     """Re-index only the files that changed, or whose search words did."""
     con = connect()
-    want = store_signature() + "|" + (get_meta(con, "enrich_sig") or "")
+    known = names.load()
+    named = names.signature()               # a rename changes the words a note is found by
+    want = store_signature() + "|" + (get_meta(con, "enrich_sig") or "") + "|" + named
     if not force and get_meta(con, "index_sig") == want:
         con.close()
         return 0
@@ -168,7 +172,7 @@ def build_index(force=False, verbose=False):
             except OSError:
                 continue
             was_hash, was_sig = old.get(rel, ("", ""))
-            if not force and was_sig and was_sig == _doc_sig(mtime, size, enriched.get(was_hash)):
+            if not force and was_sig and was_sig == _doc_sig(mtime, size, enriched.get(was_hash), named):
                 live_rels.append(rel)
                 continue
             try:
@@ -188,7 +192,7 @@ def build_index(force=False, verbose=False):
                 "  bytes=excluded.bytes, sig=excluded.sig, noted=excluded.noted, "
                 "  updates=excluded.updates",
                 (rel, path, name, descr, kind, sha, mtime, len(raw),
-                 _doc_sig(mtime, size, enriched.get(sha)), noted_on(raw, mtime),
+                 _doc_sig(mtime, size, enriched.get(sha), named), noted_on(raw, mtime),
                  "\n".join("%s %s" % u for u in split_updates(raw)[1])),
             )
             doc_id = con.execute("SELECT id FROM doc WHERE rel=?", (rel,)).fetchone()[0]
@@ -203,6 +207,7 @@ def build_index(force=False, verbose=False):
                 "FROM enrich WHERE hash=?", (sha,)
             ).fetchone()
             aids = " ".join(x for x in row if x).strip() if row else ""
+            aids = " ".join([aids] + [now for _old, now in names.renamed_in(raw, known)]).strip()
 
             for head, chunk in split_sections(body):
                 title = name if not head else "%s > %s" % (name, head)
@@ -220,6 +225,9 @@ def build_index(force=False, verbose=False):
             con.executemany("DELETE FROM chunk WHERE rel=?", gone)
             con.executemany("DELETE FROM doc WHERE rel=?", gone)
             con.executemany("DELETE FROM file_ref WHERE rel=?", gone)
+            # A note hidden behind one that is gone is the best we have again.
+            con.execute("UPDATE doc SET superseded_by='' WHERE superseded_by LIKE '%.md' "
+                        "AND superseded_by NOT IN (SELECT rel FROM doc)")
 
         set_meta(con, "index_sig", want)
         set_meta(con, "index_built", time.time())
@@ -316,6 +324,8 @@ def search(prompt, context="", limit=4, floor=DEFAULT_FLOOR, explain=False):
         con.close()
         return []
 
+    # Asked by a name it no longer has: look for it under the one it has now.
+    prompt = names.today(prompt)
     prompt_toks = tokenize(prompt)
     ctx_toks = [t for t in tokenize(context, cap=22) if t not in prompt_toks]
     if not prompt_toks and not ctx_toks:
@@ -560,6 +570,7 @@ def _doc_matrix(con):
 
 def search_hybrid(prompt, context="", limit=4, pool=40, semantic=True, explain=False):
     """Keyword recall and meaning recall over memories, fused by reciprocal rank."""
+    prompt = names.today(prompt)
     lex = search(prompt, context=context, limit=pool, floor=0.0, explain=explain)
     ranks, items = {}, {}
     for i, it in enumerate(lex):
@@ -663,13 +674,31 @@ def search_ranked(prompt, context="", limit=4, floor=DEFAULT_FLOOR):
     near = max(cos) * MEANING_NEAR
     by_word = {h["rel"] for h in search(prompt, context=context, limit=40, floor=floor)}
     fused = [h for h in pool
-             if h["rel"] in by_word or (h.get("cos") or 0.0) >= near][:limit]
+             if h["rel"] in by_word or (h.get("cos") or 0.0) >= near]
+    # Asked by its own name, a fact comes first: "acme pro plan price" used to
+    # find the note of exactly that name in twelfth place.
+    first = named_facts(prompt, pool)
+    fused = (first + [h for h in fused if h not in first])[:limit]
     # The hook reads the named subject off the first hit to decide a topic was
     # already served. A hit found by meaning alone carries none, so lend it.
     for h in fused:
         if not h.get("query_terms"):
             h["query_terms"] = lex[0]["query_terms"]
     return fused
+
+
+def named_facts(prompt, pool):
+    """The one fact whose whole name (three words or more) is in a short question."""
+    said = set(re.findall(r"[a-z0-9]+", prompt.lower()))
+    if len(said) > USEFUL_WORDS:
+        return []
+    named = []
+    for h in pool:
+        m = re.match(r"fact_(.+)\.md$", os.path.basename(h["rel"]))
+        words = set(m.group(1).split("_")) - {""} if m else set()
+        if len(words) >= 3 and words <= said:
+            named.append((len(words), h))
+    return [max(named, key=lambda n: n[0])[1]] if named else []
 
 
 # Will this note change what the assistant does? A small logistic score, fitted
@@ -796,7 +825,7 @@ def snippet_for(hit):
 def render(results):
     if not results:
         return ""
-    lines = ["<recalled-memory>"]
+    lines, known = ["<recalled-memory>"], names.load()
     for r in results:
         note = ""
         if r.get("superseded_by"):
@@ -807,9 +836,12 @@ def render(results):
             # warning from a dead file path. Say which.
             if flag.startswith("unverified:"):
                 note = " [UNVERIFIED: %s]" % flag.split(":", 1)[1].strip()
+            elif flag.startswith("outdated:"):
+                note = " [OUTDATED: %s]" % flag.split(":", 1)[1].strip()
             else:
                 note = " [STALE: %s]" % flag
-        lines.append("- **%s** (`%s`)%s: %s" % (r["title"], r["rel"], note, snippet_for(r)))
+        note += names.label(r["title"] + " " + (r.get("descr") or ""), known)
+        lines.append("- **%s** (`%s`)%s: %s" % (r["title"], r["rel"], note, inert(snippet_for(r))))
     lines.append("</recalled-memory>")
     return "\n".join(lines)
 

@@ -34,6 +34,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from hosts import typed  # noqa: E402
 from memlib import MEM_ROOT, MemoryLock, connect, forgotten, get_meta, redact, set_meta  # noqa: E402
 
 # Transcripts sit one level above the store: ~/.claude/projects/<slug>/*.jsonl
@@ -118,6 +119,8 @@ def read_turns(path, offset=0):
                 except ValueError:
                     continue
                 if not isinstance(row, dict) or row.get("type") not in ("user", "assistant"):
+                    continue
+                if row["type"] == "user" and not typed(row):
                     continue
                 msg = row.get("message") or {}
                 content = msg.get("content")

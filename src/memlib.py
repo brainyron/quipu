@@ -23,6 +23,8 @@ import sys
 import tempfile
 import time
 
+import hosts  # noqa: F401  (first, so every script reads and prints UTF-8 on Windows)
+
 try:                       # POSIX
     import fcntl
 except ImportError:        # Windows: Claude Code runs natively there too
@@ -390,7 +392,8 @@ class MemoryLock(object):
 
     def __enter__(self):
         os.makedirs(STATE_ROOT, exist_ok=True)
-        self.fh = open(LOCK_PATH, "w")
+        os.makedirs(MEM_ROOT, exist_ok=True)     # a project nobody saved anything in yet has no folder
+        self.fh = open(LOCK_PATH, "w", encoding="utf-8")
         deadline = time.time() + self.timeout
         while True:
             try:
@@ -450,7 +453,7 @@ def walk_memory():
 
 
 UPDATES_HEAD = "## Updates"
-UPDATE_LINE = re.compile(r"^- (20\d\d-\d\d-\d\d) \(auto\): (.+)$", re.M)
+UPDATE_LINE = re.compile(r"^- (20\d\d-\d\d-\d\d) \(auto\): (.+?)(?: \[said (\d\d:\d\d)\])?$", re.M)
 MAX_UPDATES = 8
 
 
@@ -458,11 +461,35 @@ UPDATE_CHARS = 1000        # room for every part of a changed rule, not just its
 
 
 def split_updates(raw):
-    """(the note as written, [(day, text)] newest first) for one memory file."""
+    """(the note as written, [(day or day and minute, text)] newest first) for one memory file."""
     i = raw.find("\n" + UPDATES_HEAD + "\n")
     if i < 0:
         return raw, []
-    return raw[:i].rstrip("\n") + "\n", UPDATE_LINE.findall(raw[i:])
+    return raw[:i].rstrip("\n") + "\n", by_time([("%s %s" % (d, m) if m else d, t) for d, t, m in UPDATE_LINE.findall(raw[i:])])
+
+
+def by_time(updates):
+    """Newest first. An older copy of this code, on another computer, sorts one day by the alphabet;
+    the lines that know their minute take their places back, the others stay where they are."""
+    out = sorted(updates, key=lambda u: u[0][:10], reverse=True)
+    for day in {u[0][:10] for u in out}:
+        at = [i for i, u in enumerate(out) if u[0][:10] == day and u[0][10:]]
+        for i, u in zip(at, sorted((out[i] for i in at), key=lambda u: u[0], reverse=True)):
+            out[i] = u
+    return out
+
+
+def joined_updates(ours, other):
+    """The added lines of two copies of one note, newest first."""
+    every = list(dict.fromkeys(list(ours) + list(other)))
+    timed = {(at[:10], t) for at, t in every if at[10:]}
+    return by_time([u for u in every if u[0][10:] or u not in timed])
+
+
+def update_lines(updates):
+    """The lines as they stand in a note. The minute goes last, where every
+    older copy of this code, on another computer, still reads the line as it is."""
+    return ["- %s (auto): %s%s" % (at[:10], t, " [said %s]" % at[11:] if at[10:] else "") for at, t in updates]
 
 
 def add_update(rel, text, day=None):
@@ -488,19 +515,54 @@ def add_update(rel, text, day=None):
             note, updates = split_updates(fh.read())
     except OSError:
         return "no such memory"
-    words = _content_words(text)
-    # "Cap it at 30s, not 60s" is all old words around one new number, and that
-    # number is the whole correction.
-    news = _numbers(text) - _numbers(note)
-    if not news and len(words & _content_words(note)) >= 0.8 * len(words):
+    if _says(note, text):
         return "already says it"
-    # A later line on the same point replaces the earlier one.
-    kept = [(d, t) for d, t in updates
-            if len(words & _content_words(t)) < 0.6 * max(1, min(len(words), len(_content_words(t))))]
-    kept = sorted(kept + [(day or time.strftime("%Y-%m-%d"), text)], reverse=True)[:MAX_UPDATES]
+    day = day or time.strftime("%Y-%m-%d %H:%M")
+    # A later line on the same point replaces the earlier one, never the reverse.
+    from said import earlier, place
+    kept = [(d, t) for d, t in updates if earlier(day, d) or not _same_point(t, text)]
+    # In front of everything that was not said later. Until 2026-12-27 two lines of one day stood in
+    # alphabetical order, and the note called the first one the newest.
+    at = place(day, [d for d, _t in kept])
+    if at >= MAX_UPDATES:
+        return "too old: newer lines fill the note"
+    kept = (kept[:at] + [(day, text)] + kept[at:])[:MAX_UPDATES]
     write_atomic(path, note.rstrip("\n") + "\n\n" + UPDATES_HEAD + "\n\n"
-                 + "\n".join("- %s (auto): %s" % u for u in kept) + "\n")
+                 + "\n".join(update_lines(kept)) + "\n")
     return "added"
+
+
+# The words that turn a rule around. "Auto-ship is not allowed" is nearly all old
+# words, and it was thrown away as "already says it" until 2026-12-27.
+TURNS = re.compile(r"(?i)\b(?:not|never|no|none|without|stop|don.?t|doesn.?t|isn.?t|aren.?t|can.?t|cannot|won.?t|"
+                   r"on|off|only|always|before|after|except|unless|instead|allowed|forbidden|enabled?|disabled?)\b")
+
+
+def _says(note, text):
+    """True only when each sentence of `text` is already one sentence of the note:
+    the same words, the same numbers and the same yes or no."""
+    split = lambda t: [x for x in re.split(r"(?<=[.!?])\s+|\n+", t) if _content_words(x)]
+    turns = lambda t: {w.lower() for w in TURNS.findall(t)}
+    have = [(_all_words(x), _numbers(x), turns(x)) for x in split(note)]
+    said = split(text)
+    return bool(said) and all(
+        any(_all_words(x) <= w and _numbers(x) <= n and turns(x) == t
+            for w, n, t in have) for x in said)
+
+
+def _same_point(old, new):
+    """Is `new` a later version of `old`? Two lines that differ only in WHAT they are
+    about ("production port", "staging port") are two points, and both stay."""
+    a, b = _all_words(old), _all_words(new)
+    return a <= b and len(b - a) <= 3
+
+
+LITTLE = set("a an the is are was were be been to of in at by for and or it its this that with as from we i you now".split())
+
+
+def _all_words(text):
+    """Every word that carries meaning, short ones too: AWS, GCP, Sam, iOS. No numbers."""
+    return {w for w in re.findall(r"[^\W_]+", text.lower()) if not w.isdigit()} - LITTLE
 
 
 def _numbers(text):
@@ -508,7 +570,7 @@ def _numbers(text):
 
 
 def _content_words(text):
-    return set(re.findall(r"[a-z0-9]{4,}", text.lower()))
+    return set(re.findall(r"[^\W\d_]{4,}|[^\W_]*\d[^\W_]*[^\W\d_][^\W_]{2,}", text.lower()))
 
 
 def read_doc(path):
@@ -640,7 +702,7 @@ def _codex(prompt, system, timeout, env):
              "--ignore-user-config", "--ignore-rules", "--disable", "hooks", "-s", "read-only",
              "-c", "model_reasoning_effort=low", "-o", out, "-"],
             input=("%s\n\n%s" % (system, prompt) if system else prompt), capture_output=True,
-            text=True, timeout=timeout, env=env, cwd=tempfile.gettempdir())
+            text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env, cwd=tempfile.gettempdir())
         if proc.returncode != 0:
             raise LLMError("codex exec exit %s: %s" % (proc.returncode, (proc.stderr or "")[-300:]))
         with open(out, encoding="utf-8") as fh:
@@ -687,7 +749,7 @@ def claude(prompt, model="haiku", timeout=300, system=None):
         cmd += ["--append-system-prompt", system]
     try:
         proc = subprocess.run(
-            cmd, input=prompt, capture_output=True, text=True,
+            cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=timeout, env=env,
         )
     except subprocess.TimeoutExpired:
@@ -741,7 +803,7 @@ def rebind(root, state=None):
 
     import sys as _sys
     mine = {"recall", "enrich", "curate", "capture", "verify", "sessions",
-            "profile", "skills"}
+            "profile", "skills", "names"}
     for name, mod in list(_sys.modules.items()):
         if name.split(".")[-1] not in mine or mod is None:
             continue
@@ -785,13 +847,27 @@ REDACT_ALSO = [
     ("Stripe test key", r"(?<![A-Za-z0-9])(?:sk|rk)_test_[A-Za-z0-9]{20,}"),
     ("Doppler token",   r"dp\.(?:st|sa|ct|pt|scim|audit)\.[A-Za-z0-9._-]{30,}"),
     ("token",           r"\beyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}"),
+    ("Supabase key",    r"\bsb(?:p|_secret|_publishable)_[A-Za-z0-9_-]{16,}"),
+    ("Google secret",   r"\bGOCSPX-[A-Za-z0-9_-]{12,}"),
+    ("Tailscale key",   r"\btskey-[a-z]+-[A-Za-z0-9-]{12,}"),
+    ("GitHub token",    r"\b(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]{20,}"),
+    ("GitLab token",    r"\bglpat-[A-Za-z0-9_-]{16,}"),
+    ("npm token",       r"\bnpm_[A-Za-z0-9]{30,}"),
+    ("Hugging Face token", r"\bhf_[A-Za-z0-9]{30,}"),
+    ("SendGrid key",    r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"),
+    ("Resend key",      r"\bre_[A-Za-z0-9]{6,}_[A-Za-z0-9]{16,}"),
+    ("webhook secret",  r"\bwhsec_[A-Za-z0-9+/=]{16,}"),
+    ("Linear key",      r"\blin_(?:api|oauth)_[A-Za-z0-9]{20,}"),
+    ("Docker token",    r"\bdckr_pat_[A-Za-z0-9_-]{16,}"),
     ("password in URL", r"(?<=://)[^/\s:@]+:[^/\s@]{6,}(?=@)"),
 ]
 # password = "x", api_key: x. Only the value goes, and only when it looks random:
 # letters and digits mixed, so prose like "token: see-doppler-core" survives.
 ASSIGNED = re.compile(
-    r"(?i)(\b(?:password|passwd|secret|api[_-]?key|access[_-]?key|token)\b[\"']?\s*[:=]\s*[\"']?)"
+    r"(?i)((?:(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,40}?|\b)(?:password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|token)"
+    r"(?:[_-]?(?:key|value))?[\"']?\s*[:=]\s*[\"']?)"
     r"(?=[A-Za-z0-9_\-./+]*\d)(?=[A-Za-z0-9_\-./+]*[A-Za-z])([A-Za-z0-9_\-./+]{16,})")
+NO_KEY = re.compile(r"(?i)page|cursor|count|limit|budget")      # next_page_token opens nothing
 _REDACT = None
 
 
@@ -809,13 +885,23 @@ def redact(text):
         _REDACT = [(n, re.compile(p)) for n, p in BLOCKING + REDACT_ALSO]
     for name, pat in _REDACT:
         text = pat.sub("[redacted %s]" % name, text)
-    return ASSIGNED.sub(lambda m: m.group(1) + "[redacted]", text)
+    return ASSIGNED.sub(lambda m: m.group(0) if NO_KEY.search(m.group(1)) else m.group(1) + "[redacted]", text)
+
+
+# A remembered text must never be able to close the block it is shown in and go on as
+# if it were the harness or the operator speaking.
+_TAGS = re.compile(r"<(/?)(recalled-memory|system-reminder|system|user|assistant|human|user-profile|"
+                   r"operator-profile|task-notification|function_calls|pasted_content)\b", re.I)
+
+
+def inert(text):
+    return _TAGS.sub(lambda m: "(%s%s" % (m.group(1), m.group(2)), text or "")
 
 
 def log_line(name, *fields):
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
-        with open(os.path.join(LOG_DIR, name), "a") as fh:
+        with open(os.path.join(LOG_DIR, name), "a", encoding="utf-8") as fh:
             fh.write(
                 "\t".join(
                     [time.strftime("%Y-%m-%d %H:%M:%S")]

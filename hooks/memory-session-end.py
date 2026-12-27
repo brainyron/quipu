@@ -50,7 +50,7 @@ def due_for_curate():
 def touch_stamp():
     try:
         os.makedirs(STATE, exist_ok=True)
-        open(STAMP, "w").write(str(time.time()))
+        open(STAMP, "w", encoding="utf-8").write(str(time.time()))
     except OSError:
         pass
 
@@ -58,7 +58,7 @@ def touch_stamp():
 def detach(argv, logname):
     """Spawn fully detached so the session can close immediately."""
     os.makedirs(LOGDIR, exist_ok=True)
-    out = open(os.path.join(LOGDIR, logname), "a")
+    out = open(os.path.join(LOGDIR, logname), "a", encoding="utf-8")
     env = dict(os.environ)
     env.pop("QUIPU_CHILD", None)
     subprocess.Popen(
@@ -123,7 +123,7 @@ def main():
     # finishes inside its own window and leaves a marker so maintain runs soon.
     try:
         os.makedirs(STATE, exist_ok=True)
-        open(os.path.join(STATE, "session-ended"), "w").write(str(time.time()))
+        open(os.path.join(STATE, "session-ended"), "w", encoding="utf-8").write(str(time.time()))
     except OSError:
         pass
 

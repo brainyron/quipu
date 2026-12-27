@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import deliver  # noqa: E402
 import recall  # noqa: E402
 from memlib import (  # noqa: E402
-    LLM_AGENT, LLM_BASE_URL, MEM_ROOT, MemoryLock, claude, connect, get_meta, log_line, redact, set_meta, split_updates,
+    LLM_AGENT, LLM_BASE_URL, MEM_ROOT, MemoryLock, claude, connect, get_meta, inert, log_line, redact, set_meta, split_updates,
 )
 
 MODEL = os.environ.get("QUIPU_PICKER_MODEL") or "haiku"
@@ -68,7 +68,7 @@ def ask_model(prompt):
         [shutil.which("claude") or "claude", "-p", "--model", MODEL, "--output-format", "text",
          "--tools", "", "--strict-mcp-config", "--setting-sources", "",
          "--disable-slash-commands", "--no-session-persistence", "--system-prompt", "You pick stored notes. You output JSON only."],
-        input=prompt, capture_output=True, text=True, timeout=TIMEOUT,
+        input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT,
         cwd=tempfile.gettempdir(), env=dict(os.environ, QUIPU_CHILD="1"))
     return proc.stdout if proc.returncode == 0 else ""
 
@@ -130,7 +130,7 @@ def whole(rel, short):
         cut = full[:WHOLE_NOTE]
         full = cut[:max(cut.rfind(". ") + 1, WHOLE_NOTE // 2)] + " (more in the file)"
     # One statement per line. In a paragraph the fifth rule of six gets skipped.
-    return redact("\n  - ".join(SENTENCE.split(full)))
+    return inert(redact("\n  - ".join(SENTENCE.split(full))))
 
 
 def run(job, model=ask_model):
@@ -164,7 +164,7 @@ def main():
         return
     if cmd == "on":
         os.makedirs(os.path.dirname(deliver.PICKER_ON), exist_ok=True)
-        with open(deliver.PICKER_ON, "w") as fh:
+        with open(deliver.PICKER_ON, "w", encoding="utf-8") as fh:
             fh.write(time.strftime("%Y-%m-%d %H:%M:%S\n"))
     elif cmd == "off" and os.path.exists(deliver.PICKER_ON):
         os.remove(deliver.PICKER_ON)

@@ -31,7 +31,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import commits  # noqa: E402
-from memlib import MEM_ROOT, STATE_ROOT, connect, detach_kwargs, redact  # noqa: E402
+from memlib import MEM_ROOT, STATE_ROOT, connect, detach_kwargs, inert, redact  # noqa: E402
 
 SESSIONS = os.path.join(STATE_ROOT, "sessions")
 PICKER_ON = os.path.join(STATE_ROOT, "picker.on")
@@ -200,6 +200,8 @@ def flagged(con, rel):
     flag = (row[0] if row else "") or ""
     if flag.startswith("unverified:"):
         return " [UNVERIFIED: %s]" % flag.split(":", 1)[1].strip()
+    if flag.startswith("outdated:"):
+        return " [OUTDATED: %s]" % flag.split(":", 1)[1].strip()
     return " [STALE: %s]" % flag if flag else ""
 
 
@@ -282,7 +284,7 @@ def after_tool(session_id, tool, args, cwd=""):
                            "shown": touched.get("shown", 0) + bool(hit), "commits": told}
                 _write(_path(session_id, "files"), touched)
         if from_git and not lines:
-            return "<recalled-memory>\n%s\n\n%s\n</recalled-memory>" % (FROM_GIT, from_git)
+            return "<recalled-memory>\n%s\n\n%s\n</recalled-memory>" % (FROM_GIT, inert(from_git))
         if not lines:
             return ""
         mark_seen(session_id, rels)

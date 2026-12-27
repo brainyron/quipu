@@ -27,16 +27,22 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
+import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import recall  # noqa: E402
-from hosts import turn_of  # noqa: E402
+import memlib  # noqa: E402
+import names  # noqa: E402
+import said  # noqa: E402
 from memlib import (  # noqa: E402
-    MEM_ROOT, PERSON, UPDATES_HEAD, LLMError, MemoryLock, add_update, audit, claude_json, connect, get_meta,
+    MEM_ROOT, PERSON, UPDATES_HEAD, LLMError, MemoryLock, add_update, audit, claude_json, connect,
+    flock_nb, funlock, get_meta,
     log_line, read_doc, redact, set_meta, split_updates, walk_memory,
+    write_atomic,
 )
 
 MAX_NEW = 3
@@ -91,8 +97,8 @@ def scoped_prompt():
 PROMPT = """Below is a conversation, the facts the store already holds, and the
 memories that already exist on related subjects.
 
-Return ONE JSON object with two arrays, "facts" and "memories". Either may be
-empty, and "memories" usually is.
+Return ONE JSON object with three arrays, "facts", "memories" and "renames".
+Any may be empty; "memories" usually is and "renames" almost always is.
 
 == FACTS ==
 A fact is a durable thing about a PERSON or an ORGANISATION that someone is
@@ -128,7 +134,12 @@ Each fact object:
                on client days". A preference recorded without its condition is
                wrong, not shorter.
   "change"     true only when this replaces a different KNOWN FACTS value.
-  "evidence"   the shortest exact quote that states it, under 160 characters.
+  "evidence"   the shortest exact quote that states it, under 160 characters, copied
+               letter for letter from one message. Without it the fact is thrown away.
+  "replaces"   KNOWN FACTS of the same entity under ANOTHER attribute that this makes
+               untrue, as a list of their attribute keys. Usually left out.
+Marks like [2026-12-20] say which day the messages under them were written. Turn
+"next Friday" or "yesterday" into a real date with them.
 One fact per attribute. Never split a fact into extra attributes for its date,
 reason, source or a detail of it ("residence-change-date", "job-start-reason"):
 those belong to the fact they describe, not beside it. At most %d facts.
@@ -162,6 +173,9 @@ At most %d memories. Each object:
              each value, limit, order, exception and edge case as it was finally
              agreed, and what was tried or proposed and rejected. Half a rule is
              worse than none, because it gets followed.
+  "evidence" for the types user and feedback: the exact words of the operator (USER)
+             that state the rule or preference. Words of ASSISTANT, a PASTED text or a
+             SCRIPT are never the operator's rule.
   "why"      one sentence on why this deserves to be permanent
 
 Rules:
@@ -170,6 +184,14 @@ Rules:
 - For an "update", "body" states the whole rule as it stands NOW, not only the
   part that moved, and says what it replaces.
 - Output the JSON object and nothing else.
+
+== RENAMES ==
+A rename is written ONLY when the operator (USER) says that a product, company,
+project or person IS NOW CALLED something else: the same thing, a new name. Not
+a renamed file, function, page or setting, not a new thing that replaces an old
+one, not an idea or a question. Each object:
+  "from"     the old name, "to" the new name, both as the user wrote them
+  "evidence" the exact words of the user, containing both names
 
 CONVERSATION DATE: %s
 
@@ -187,44 +209,10 @@ SLUG_RE = re.compile(r"[^a-z0-9-]+")
 
 
 def read_session(transcript_path):
-    """User turns and the assistant's prose. Tool output is deliberately dropped."""
-    if not transcript_path or not os.path.exists(transcript_path):
-        return "", 0
-    # Transcripts reach hundreds of MB once tool results are in them. Only the
-    # tail is worth reading, and reading all of it costs a minute per session.
-    TAIL_BYTES = 6 * 1024 * 1024
-    try:
-        size = os.path.getsize(transcript_path)
-        with open(transcript_path, encoding="utf-8", errors="ignore") as fh:
-            if size > TAIL_BYTES:
-                fh.seek(size - TAIL_BYTES)
-                fh.readline()          # discard the partial line
-            lines = fh.readlines()
-    except OSError:
-        return "", 0
-
-    turns = []
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        said = turn_of(row)
-        if not said:
-            continue
-        kind, content = said
-        content = re.sub(r"<[a-z-]+>.*?</[a-z-]+>", " ", content, flags=re.S)
-        content = re.sub(r"\s+", " ", content).strip()
-        if len(content) < 15:
-            continue
-        turns.append("%s: %s" % ("USER" if kind == "user" else "ASSISTANT", content[:2500]))
-
-    text = "\n\n".join(turns)
+    """(what was said, how many turns). The start and the end when it is long."""
+    turns = said.turns_in(transcript_path or "", script=said.scripted(transcript_path or ""))
+    text = said.render(turns)
     if len(text) > SESSION_CHARS:
-        # Keep the start (what was asked) and the end (what was learned).
         text = text[: SESSION_CHARS // 3] + "\n\n[...]\n\n" + text[-(2 * SESSION_CHARS // 3):]
     return text, len(turns)
 
@@ -302,6 +290,20 @@ def _forgotten(*parts):
     return forgotten(*parts)
 
 
+def own_words(prop, turns):
+    """A rule or preference counts as the operator's only if the operator said it.
+
+    Otherwise it is kept as what it is, a conclusion somebody else drew."""
+    if turns is None or prop.get("type") not in ("user", "feedback"):
+        return prop, ""
+    from_ = said.source(str(prop.get("evidence") or ""), turns, said.OPERATOR)
+    if from_ and len(said.words(prop.get("evidence"))) >= 3:
+        return prop, from_.at or from_.day
+    return dict(prop, type="project", body="%s\n\nNot in the operator's own words: this was concluded by the "
+                "assistant or came from a pasted text or a script. Ask before treating it as a rule."
+                % (prop.get("body") or "").strip()), ""
+
+
 def write_memory(prop, session_id, session_date=""):
     if _forgotten(prop.get("name"), prop.get("description"), prop.get("body")):
         return None, "forgotten (forget.txt)"
@@ -363,7 +365,7 @@ SECRETISH = re.compile(
 
 
 def _key(text, cap=40):
-    return (SLUG_RE.sub("-", (text or "").lower().strip()).strip("-") or "x")[:cap]
+    return names.key(text, cap) or "x"
 
 
 def fact_path(entity, attribute):
@@ -373,11 +375,18 @@ def fact_path(entity, attribute):
 
 def _read_fact(path):
     """(current value, as_of, history list, evidence) from a fact note."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return parse_fact(fh.read())
+    except OSError:
+        return "", "", [], ""
+
+
+def parse_fact(raw):
     cur = as_of = evidence = ""
     history = []
-    try:
-        for line in open(path, encoding="utf-8"):
-            line = line.rstrip("\n")
+    if raw:
+        for line in raw.split("\n"):
             if line == UPDATES_HEAD:
                 break                    # lines added later are not value history
             if line.startswith("Current: "):
@@ -389,18 +398,23 @@ def _read_fact(path):
             elif line.startswith("- ") and ": " in line:
                 d, v = line[2:].split(": ", 1)
                 history.append((d.strip(), v.strip()))
-    except OSError:
-        pass
     return cur, as_of, history, evidence
 
 
-def known_facts(limit=80):
+def known_facts(limit=80, text=""):
     """Every fact note's current value, so the model reuses keys instead of
-    inventing a second name for the same attribute."""
-    rows = []
+    inventing a second name for the same attribute.
+
+    With `text`, the facts about whoever it mentions come first. The newest 80 of
+    1,527 left out nearly everything, so the same price got five labels."""
+    rows, about, known = [], {}, names.load()
+    said = set(re.findall(r"[a-z0-9]{3,}", text.lower()))
+    con = connect()
+    replaced = {r[0] for r in con.execute("SELECT rel FROM doc WHERE superseded_by<>''")}
+    con.close()
     for path, rel, mtime in walk_memory():
         base = os.path.basename(rel)
-        if not base.startswith(FACT_PREFIX):
+        if not base.startswith(FACT_PREFIX) or rel in replaced:
             continue
         try:
             meta, _b, _s, _r = read_doc(path)
@@ -411,71 +425,45 @@ def known_facts(limit=80):
         attribute = meta.get("attribute") or md.get("attribute") or ""
         cur, as_of, _h, _e = _read_fact(path)
         if entity and attribute and cur:
-            rows.append((mtime, "- %s / %s = %s%s" % (entity, attribute, cur,
+            if entity not in about:
+                about[entity] = bool(text) and names.mentions(text, entity, known)
+            close = about[entity] and 1 + len(said & set(re.split(r"[-_ ]", attribute)))
+            rows.append((int(close), mtime, "- %s / %s = %s%s" % (entity, attribute, cur,
                                                      (" (as of %s)" % as_of) if as_of else "")))
     rows.sort(reverse=True)
-    return "\n".join(r[1] for r in rows[:limit]) or "(none yet)"
+    return "\n".join(r[2] for r in rows[:limit]) or "(none yet)"
+
+
+VALUE_WORDS = re.compile(r"(?:(?<![\w)])-)?\d+(?:[.,:]\d+)*%?|[^\s\d\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e\u2010-\u201f\u20a0-\u20bf\u00a3\u00a5]+[+#]*")
+MONEY = re.compile(r"[$\u00a3\u00a5\u20a0-\u20bf]")
 
 
 def _same(a, b):
-    norm = lambda x: re.sub(r"[^a-z0-9]+", " ", (x or "").lower()).strip()
-    return norm(a) == norm(b)
+    """The same value in any alphabet. "-5" is not "5", "1.5%" is not "15%", C++ is not C#."""
+    norm = lambda x: VALUE_WORDS.findall(unicodedata.normalize("NFKC", str(x or "")).casefold())
+    x, y = set(MONEY.findall(str(a or ""))), set(MONEY.findall(str(b or "")))
+    return norm(a) == norm(b) and (x == y or not x or not y)
 
 
-def write_fact(fact, session_date="", session_id=""):
-    """Create or update one fact note. Returns (filename, status)."""
-    if _forgotten(*fact.values()):
-        return None, "forgotten (forget.txt)"
-    entity = (fact.get("entity") or "").strip()
-    # The default person's facts are filed under "user"; in multi-user mode
-    # another person's facts go under their own name so the two never
-    # overwrite each other's history.
-    if PERSON != "me" and entity.lower() in ("user", "the user"):
-        entity = PERSON
-    attribute = (fact.get("attribute") or "").strip()
-    value = re.sub(r"\s+", " ", str(fact.get("value") or "")).strip()
-    if not entity or not attribute or not value:
-        return None, "incomplete"
-    # A fact value is a noun phrase. Anything longer is a narrative that belongs
-    # in a memory, and nothing about credentials is ever a fact.
-    if len(value) > 120 or len(value.split()) > 16:
-        return None, "value too long for a fact"
-    if re.search(r"(?i)\b(token|api[ _-]?key|password|secret|credential|private key)s?\b",
-                 entity + " " + attribute + " " + value):
-        return None, "refused: credentials are never facts"
-    if SECRETISH.search(value):
-        return None, "refused: looks like a secret"
-    evidence = re.sub(r"\s+", " ", str(fact.get("evidence") or "")).strip()[:200]
-    if SECRETISH.search(evidence):
-        evidence = ""
-    when = (session_date or time.strftime("%Y-%m-%d"))[:10]
-    path = fact_path(entity, attribute)
-    fname = os.path.basename(path)
-    cur, as_of, history, old_evidence = _read_fact(path) if os.path.exists(path) else ("", "", [], "")
+def _echo(value, cur, history):
+    """An earlier value said again, even in other words: "$99 per month" for "$99 a month"."""
+    n, now = said.numbers(value), said.numbers(cur)
+    return any(_same(v, value) or n and n != now and said.numbers(v) == n for _d, v in history if not _same(v, cur))
 
-    if cur and _same(cur, value):
-        # A confirmation writes nothing. Rewriting the file only to move a
-        # "last confirmed" date changed its content, which re-triggered every
-        # downstream pass that keys on content, for no new information.
-        return fname, "confirmed"
-    elif cur and as_of and when < as_of[:10]:
-        # Learned late from an old session: it cannot replace what came after it.
-        return fname, "older than what is known"
-    else:
-        status = "changed" if cur else "new"
-        history = [(when, value)] + (history or ([(as_of, cur)] if cur else []))
 
+def _write_fact_note(path, entity, attribute, value, when, history, evidence="", session_id="", extra=(), who=""):
+    """One fact note: the value now, the evidence, the dated history, later additions."""
     label = "%s %s" % (entity, attribute.replace("-", " ").replace("_", " "))
     # Dates are what make a fact answerable: "did it change recently?" needs the
     # day the current value started, and "what was it before?" needs the old
     # value with the window it held. History is newest first and a confirmation
     # adds no row, so the top row is the day the current value began.
-    since = history[0][0] if history and _same(history[0][1], value) else when
+    since = (history[0][0] if history and _same(history[0][1], value) else when)[:10]
     descr = "%s: %s (since %s)." % (label, value, since)
     older = [(d, v) for d, v in history if not _same(v, value)]
     if older:
         p_from, p_val = older[0]
-        descr += " Previously %s (from %s until %s)." % (p_val, p_from, since)
+        descr += " Previously %s (from %s until %s)." % (p_val, p_from[:10], since)
     lines = ["---",
              "name: fact-%s-%s" % (_key(entity), _key(attribute)),
              "description: %s" % json.dumps(descr[:260]),
@@ -489,6 +477,8 @@ def write_fact(fact, session_date="", session_id=""):
              "Current: %s (as of %s)" % (value, when)]
     if evidence:
         lines.append('Evidence: "%s"' % evidence.replace('"', "'"))
+    if who in said.WHO_ELSE:
+        lines.append("Said by: %s" % said.WHO_ELSE[who])
     lines += ["", "History, newest first:"]
     seen = set()
     for d, v in history:
@@ -503,12 +493,241 @@ def write_fact(fact, session_date="", session_id=""):
     if os.path.exists(path):
         with open(path, encoding="utf-8") as fh:
             added = split_updates(fh.read())[1]
-        if added:
-            lines += ["", UPDATES_HEAD, ""] + ["- %s (auto): %s" % u for u in added]
+    else:
+        added = []
+    added = memlib.joined_updates(added, extra) if extra else added
+    if added:
+        lines += ["", UPDATES_HEAD, ""] + memlib.update_lines(added)
     tmp = path + ".tmp"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
     os.replace(tmp, path)
+
+
+def _revive(rel):
+    """A fact that just got a new value is not outdated any more."""
+    con = connect()
+    con.execute("UPDATE doc SET superseded_by='' WHERE rel=?", (rel,))
+    con.commit()
+    con.close()
+
+
+def _replaced_on(rel):
+    """The day the note that replaced this one was true from, or 'never'."""
+    con = connect()
+    row = con.execute("SELECT superseded_by FROM doc WHERE rel=?", (rel,)).fetchone()
+    con.close()
+    if not row or not row[0]:
+        return "9999"
+    return _read_fact(os.path.join(MEM_ROOT, row[0]))[1] or "9999"
+
+
+def _said_again(rel, value, when=""):
+    """The last time the value in use was repeated. It lives in the database, not in the note:
+    a note that changes for no new information makes every later pass read it again."""
+    con = connect()
+    seen = (get_meta(con, "again:" + rel) or "").split("|", 1)
+    known = seen[0] if len(seen) == 2 and _same(seen[1], value) else ""
+    if when and known < when:
+        set_meta(con, "again:" + rel, "%s|%s" % (when, value))
+        con.commit()
+    con.close()
+    return known
+
+
+def _said_by(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return speaker_in(fh.read())
+    except OSError:
+        return ""
+
+
+def speaker_in(raw):
+    line = re.search(r"(?m)^Said by: (.+)$", raw)
+    return next((k for k, v in said.WHO_ELSE.items() if line and v == line.group(1)), "")
+
+
+def fold_names():
+    """Move every fact filed under a retired name to the name in use. Safe to repeat.
+
+    Both histories are kept and sorted by date, so the newest value is current
+    whichever name it was recorded under. git holds the old files."""
+    known, moved = names.load(), {}
+    if not known["renames"]:
+        return 0
+    for path, rel, _mtime in list(walk_memory()):
+        if not os.path.basename(rel).startswith(FACT_PREFIX):
+            continue
+        meta, _b, _s, raw = read_doc(path)
+        md = meta.get("metadata") if isinstance(meta.get("metadata"), dict) else {}
+        old = meta.get("entity") or md.get("entity") or ""
+        attribute = meta.get("attribute") or md.get("attribute") or ""
+        new = names.canonical(old, known)
+        if not old or not attribute or new == names.key(old):
+            continue
+        to = fact_path(new, attribute)
+        both = [p for p in (to, path) if os.path.exists(p)]                  # a tie goes to the name in use
+        sides = [_read_fact(p) for p in both]
+        history = sorted({(d, v) for cur, as_of, h, _e in sides for d, v in (h or [(as_of, cur)]) if v}, reverse=True)
+        cur, as_of, _h, evidence = max(sides, key=lambda x: (x[1], x[0]))      # a tie ends the same way everywhere
+        if not cur:
+            continue
+        who = _said_by(max(both, key=lambda p: _read_fact(p)[1]))
+        seen_at = max(os.path.getmtime(p) for p in (to, path) if os.path.exists(p))
+        _write_fact_note(to, new, attribute, cur, as_of or time.strftime("%Y-%m-%d"), history, evidence,
+                         extra=split_updates(raw)[1], who=who)
+        os.utime(to, (seen_at, seen_at))         # moved, not learned again today
+        os.remove(path)
+        moved[os.path.basename(path)[:-3]] = os.path.basename(to)[:-3]
+        _revive(os.path.basename(to))
+    if moved:
+        _relink(moved)
+        con = connect()                          # what a moved fact had replaced stays replaced
+        con.executemany("UPDATE doc SET superseded_by=? WHERE superseded_by=?",
+                        [(new + ".md", old + ".md") for old, new in moved.items()])
+        con.commit()
+        con.close()
+    return len(moved)
+
+
+def _relink(moved):
+    """Point links at the notes' new names. Both spellings: fact_a__b and fact-a-b."""
+    every = dict(moved)
+    every.update({re.sub(r"_+", "-", a): re.sub(r"_+", "-", b) for a, b in moved.items()})
+    link = re.compile(r"(?<![\w-])(?:%s)(?![\w-])" % "|".join(sorted(map(re.escape, every), key=len, reverse=True)))
+    for path, _rel, mtime in list(walk_memory()):
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read()
+        fixed = link.sub(lambda m: every[m.group(0)], raw)
+        if fixed != raw:
+            write_atomic(path, fixed)
+            os.utime(path, (mtime, mtime))       # a moved link does not make a note newer
+
+
+def merge_facts(ours, theirs):
+    """Two machines wrote the same fact note apart. Both histories, the newest value on top."""
+    sides = [x for x in (parse_fact(ours), parse_fact(theirs)) if x[0]]
+    if len(sides) < 2:
+        return None
+    history = sorted({(d, v) for cur, as_of, h, _e in sides for d, v in (h or [(as_of, cur)]) if v}, reverse=True)
+    cur, as_of, _h, evidence = max(sides, key=lambda x: (x[1], x[0]))      # a tie ends the same way everywhere
+    return cur, as_of, history, evidence
+
+
+def take_rename(found, text, day=""):
+    """Believe a rename only if the operator said it, in these words, about something we know."""
+    old, new = str(found.get("from") or "").strip(), str(found.get("to") or "").strip()
+    quote = re.sub(r"\s+", " ", str(found.get("evidence") or "")).strip().strip('"').rstrip(".").lower()
+    own = " ".join(t.text for t in said.from_text(text) if t.who == said.OPERATOR)
+    if (not quote or quote not in re.sub(r"\s+", " ", own).lower()
+            or not all(n and names.mentions(quote, n) for n in (old, new)) or _forgotten(old, new)):
+        return False
+    whole = next((s for s in re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", own).lower()) if quote in s), quote)
+    if whole.endswith("?") or re.search(r"\b(should|could|might|maybe|perhaps|what if|if we|thinking of)\b", whole):
+        return False                         # an idea about a name is not a new name
+    prefix = os.path.basename(fact_path(names.canonical(old), "x")).split("__")[0] + "__"
+    if not any(f.startswith(prefix) for f in os.listdir(MEM_ROOT)):
+        return False
+    return names.rename(old, new, day, quote)
+
+
+# A value that gives an order is an attack or a mistake, never a fact.
+ORDER = re.compile(r"(?i)\b(?:ignore|disregard|forget) (?:all|any|every|the|previous|prior|earlier)\b"
+                   r"|\bsystem prompt\b|\byou (?:must|should) (?:now|always|never)\b|</?[a-z_-]+>")
+
+
+def write_fact(fact, session_date="", session_id="", turns=None):
+    """Create or update one fact note. Returns (filename, status).
+
+    With `turns`, the quote has to be in the conversation, and the message it sits in
+    decides who said it and on which day. Without, the caller vouches for both.
+    """
+    if _forgotten(*fact.values()):
+        return None, "forgotten (forget.txt)"
+    entity = (fact.get("entity") or "").strip()
+    # The default person's facts are filed under "user"; in multi-user mode
+    # another person's facts go under their own name so the two never
+    # overwrite each other's history.
+    if PERSON != "me" and entity.lower() in ("user", "the user"):
+        entity = PERSON
+    entity = names.canonical(entity) or entity       # filed under the name in use today
+    attribute = (fact.get("attribute") or "").strip()
+    value = re.sub(r"\s+", " ", str(fact.get("value") or "")).strip()
+    if not entity or not attribute or not value:
+        return None, "incomplete"
+    # A fact value is a noun phrase. Anything longer is a narrative that belongs
+    # in a memory, and nothing about credentials is ever a fact.
+    if len(value) > 120 or len(value.split()) > 16:
+        return None, "value too long for a fact"
+    if re.search(r"(?i)\b(token|api[ _-]?key|password|secret|credential|private key)s?\b",
+                 entity + " " + attribute + " " + value):
+        return None, "refused: credentials are never facts"
+    if SECRETISH.search(value) or redact(value) != value:
+        return None, "refused: looks like a secret"
+    if ORDER.search(value):
+        return None, "refused: an instruction is not a fact"
+    evidence = re.sub(r"\s+", " ", str(fact.get("evidence") or "")).strip()[:200]
+    today, who = time.strftime("%Y-%m-%d"), ""
+    when = (session_date or today)[:10]
+    if turns is not None:
+        from_ = said.source(evidence, turns)
+        if not from_:
+            return None, "refused: nobody said it"
+        if from_.who == said.SCRIPT:
+            return None, "refused: a script said it"
+        if len(said.words(evidence)) < 3 and not set(said.words(value)) & set(said.words(from_.text)):
+            return None, "refused: the quote does not say it"        # "yes" proves anything
+        plain = re.sub(r"\b20\d\d(?:-\d\d-\d\d)?\b", "", value)         # "Friday" may become a date
+        amounts, heard = said.numbers(plain), said.numbers(from_.text)
+        dated = plain != value or re.search(r"(?i)\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)", value)
+        if amounts and heard and not amounts & heard and not dated:
+            return None, "refused: the message has another number"
+        who, when = from_.who, from_.at or from_.day or when
+    when = when if when[:10] <= today else today                          # nothing was said tomorrow
+    if SECRETISH.search(evidence) or redact(evidence) != evidence:
+        evidence = ""
+    path = fact_path(entity, attribute)
+    fname = os.path.basename(path)
+    cur, as_of, history, old_evidence = _read_fact(path) if os.path.exists(path) else ("", "", [], "")
+
+    if cur and _same(cur, value):
+        # A confirmation writes nothing. Rewriting the file only to move a
+        # "last confirmed" date changed its content, which re-triggered every
+        # downstream pass that keys on content, for no new information.
+        # But said again by the operator after another label replaced it, it is true again.
+        if who == said.OPERATOR and said.earlier(_replaced_on(fname), when):
+            _revive(fname)
+        if who == said.OPERATOR:
+            _said_again(fname, value, when)
+        return fname, "confirmed"
+    again = _said_again(fname, cur)                  # it may have been said again after it was set
+    last = max([as_of, again] + [d for d, _v in history if d[:2] == "20"])
+    # The clock decides, whoever speaks. In 17 of 18 real cases where the assistant spoke after the
+    # operator on one day it was right: "approved" had become "live".
+    if cur and as_of and said.earlier(when, last):
+        # Learned late from an old session: it cannot replace what came after it,
+        # but it did hold once, so it takes its place in the history.
+        rows = history or [(as_of, cur)]
+        if again and said.earlier(when, again) and not said.earlier(when, as_of):
+            rows, as_of = [(again, cur)] + rows, again      # said between the two: it held, then it went back
+        at = said.place(when, [d for d, _v in rows])
+        if at < len(rows) and (_same(rows[at][1], value) or rows[at][0] == when):
+            return fname, "older than what is known"
+        _write_fact_note(path, entity, attribute, cur, as_of, rows[:at] + [(when, value)] + rows[at:],
+                         old_evidence, session_id, who=_said_by(path))
+        return fname, "history"
+    elif who == said.ASSISTANT and _echo(value, cur, history):
+        # The assistant repeating an old note is how a value that ended comes back to life.
+        return fname, "refused: an echo of an earlier value"
+    else:
+        status = "changed" if cur else "new"
+        history = [(when, value)] + (history or ([(as_of, cur)] if cur else []))
+
+    _write_fact_note(path, entity, attribute, value, when, history, evidence, session_id, who=who)
+    if status == "changed":
+        _revive(fname)
     return fname, status
 
 
@@ -521,6 +740,10 @@ def changed(prop):
     return body if body and said else ("%s %s" % (head, body)).strip()
 
 
+SAID = said.OPERATOR         # how a session labels the operator's own words
+RENAMES = []                 # what the last propose_all call heard about names
+
+
 def propose_all(text, n_turns, model="haiku", session_date=""):
     """(memories, facts) worth keeping from session text already in hand.
 
@@ -529,9 +752,10 @@ def propose_all(text, n_turns, model="haiku", session_date=""):
     """
     recall.build_index()
     prompt = scoped_prompt() % (MAX_FACTS, MAX_NEW, session_date or time.strftime("%Y-%m-%d"),
-                       text, known_facts(), related_memories(text))
+                       text, known_facts(160, text), related_memories(text))
     data = claude_json(prompt, model=model, timeout=420, system=SYSTEM)
     memories, facts = [], []
+    RENAMES[:] = [r for r in (data.get("renames") or []) if isinstance(r, dict)][:2] if isinstance(data, dict) else []
     if isinstance(data, dict):
         memories = data.get("memories") or data.get("results") or []
         facts = data.get("facts") or []
@@ -539,8 +763,15 @@ def propose_all(text, n_turns, model="haiku", session_date=""):
         # an older-style bare array: treat objects with an entity as facts
         facts = [d for d in data if isinstance(d, dict) and d.get("entity")]
         memories = [d for d in data if isinstance(d, dict) and not d.get("entity")]
-    memories = [m for m in memories if isinstance(m, dict)][:MAX_NEW]
-    facts = [f for f in facts if isinstance(f, dict)][:MAX_FACTS]
+    lost_shape = sum(not isinstance(x, dict) for x in list(memories) + list(facts))
+    if lost_shape:
+        log_line("memory-capture.log", "DROPPED", "%d answer(s) in the wrong shape" % lost_shape)
+    def tidy(x):                             # a number or a list where words belong is still an answer
+        return {str(k): v if k == "replaces" and isinstance(v, list) else
+                " ".join(map(str, v)) if isinstance(v, list) else "" if v is None else str(v) for k, v in x.items()}
+    memories = [tidy(m) for m in memories if isinstance(m, dict)][:MAX_NEW]
+    facts = [tidy(f) for f in facts if isinstance(f, dict)][:MAX_FACTS]
+    RENAMES[:] = [tidy(r) for r in RENAMES]
     return memories, facts
 
 
@@ -549,33 +780,239 @@ def propose(text, n_turns, model="haiku"):
     return propose_all(text, n_turns, model=model)[0]
 
 
-def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True, session_date=""):
-    text, n_turns = read_session(transcript_path)
-    if n_turns < MIN_TURNS or len(text) < MIN_CHARS:
-        if verbose:
-            print("session too small to be worth capturing (%d turns)" % n_turns)
-        return []
+CHUNKS_PER_RUN = 6           # one session end; the rest waits for the next pass
+CATCH_UP_DAYS = 14
+IDLE = 30 * 60               # a session still being typed in is not finished
+TRIES = 5
 
+STATE = """
+CREATE TABLE IF NOT EXISTS learned (
+  sid   TEXT PRIMARY KEY,
+  path  TEXT NOT NULL,
+  done  INTEGER NOT NULL DEFAULT 0,
+  seen  INTEGER NOT NULL DEFAULT 0,
+  tries INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '',
+  ts    REAL NOT NULL DEFAULT 0
+);
+"""
+
+
+def progress(path):
+    """(bytes learned from, bytes looked at, failed tries) for one session."""
+    con = connect()
+    con.executescript(STATE)
+    row = con.execute("SELECT done, seen, tries FROM learned WHERE sid=?", (sid_of(path),)).fetchone()
+    con.close()
+    return row or (0, 0, 0)
+
+
+def sid_of(path):
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def note_progress(path, done, seen, tries=0, error=""):
+    con = connect()
+    con.executescript(STATE)
+    con.execute("INSERT INTO learned(sid, path, done, seen, tries, error, ts) VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(sid) DO UPDATE SET path=excluded.path, done=excluded.done, seen=excluded.seen, "
+                "tries=excluded.tries, error=excluded.error, ts=excluded.ts",
+                (sid_of(path), path, done, seen, tries, error[:200], time.time()))
+    con.commit()
+    con.close()
+
+
+def another_project(path):
+    """A session from a folder that has no memory of its own and is not part of ours.
+
+    Its facts used to land in this store, so one client's work could turn up in
+    another's. Folders inside the project keep sharing its memory."""
+    if os.environ.get("QUIPU_ROOT"):
+        return False                     # this machine named one store for everything
+    ours, theirs = os.path.basename(os.path.dirname(MEM_ROOT)), os.path.basename(os.path.dirname(path))
+    if not theirs.startswith("-") and not re.match(r"[A-Za-z]--", theirs):
+        return False                     # not a Claude Code project folder
+    try:                                 # the folder name turns every / into -, so ask the log itself
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            where = re.search(r'"cwd"\s*:\s*("(?:[^"\\]|\\.)*")', fh.read(200000))
+        folder = json.loads(where.group(1)) if where else ""
+    except (OSError, ValueError):
+        folder = ""
+    if folder:
+        while folder and memlib._project_slug(folder) != ours:
+            up = os.path.dirname(folder)
+            if up == folder:
+                return True
+            folder = up
+        return False
+    return theirs != ours and not theirs.startswith(ours + "-")
+
+
+def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True, session_date="", most=CHUNKS_PER_RUN):
+    """Learn from everything said since the last time, piece by piece.
+
+    A piece counts as read only after what it taught is on disk. A model that was
+    busy, a full store or a closed laptop used to lose the session for good (20 had
+    failed by 2026-12-27, 6 of them never seen again), and the middle of a long one
+    was never read at all."""
+    if not transcript_path or not os.path.exists(transcript_path):
+        return []
+    if another_project(transcript_path):
+        log_line("memory-capture.log", "SKIPPED", sid_of(transcript_path)[:8], "another project")
+        return []
+    guard = None
+    if not dry:
+        os.makedirs(memlib.STATE_ROOT, exist_ok=True)
+        guard = open(os.path.join(memlib.STATE_ROOT, "capture-%s.lock" % sid_of(transcript_path)[:40]), "w", encoding="utf-8")
+        try:
+            flock_nb(guard)
+        except IOError:
+            guard.close()
+            return []                        # being read right now
     try:
-        props, facts = propose_all(text, n_turns, model=model, session_date=session_date)
-    except LLMError as exc:
-        log_line("memory-capture.log", "ERROR", (session_id or "?")[:8], str(exc)[:200])
-        if verbose:
-            print("capture failed: %s" % exc)
-        return []
+        return _run(transcript_path, session_id, model, dry, verbose, session_date, most)
+    finally:
+        if guard:
+            name = guard.name
+            funlock(guard)
+            guard.close()
+            try:
+                os.remove(name)
+            except OSError:
+                pass
 
-    fact_log = []
+
+def _run(path, session_id, model, dry, verbose, session_date, most):
+    done, _seen, tries = progress(path)
+    size = os.path.getsize(path)
+    if done > size:
+        done = 0                             # rewritten, not appended to
+    script = said.scripted(path)
+    turns = said.turns_in(path, done, script=script)
+    # A correction typed after the last save says "not 99, 129" and little else, so what
+    # came just before it is read again with it.
+    before = [t for t in said.turns_in(path, max(0, done - 200_000), script=script) if t.end <= done][-2:] if done else []
+    written, n = [], 0
+    for piece in said.chunks(turns, SESSION_CHARS):
+        if n >= most:
+            break
+        small = len(piece) < MIN_TURNS or sum(len(t.text) for t in piece) < MIN_CHARS
+        if small and (done or n) and any(t.who == said.OPERATOR for t in piece):
+            small = False                    # a short addition to a session already read counts
+        if small:
+            if verbose and not n:
+                print("session too small to be worth capturing (%d turns)" % len(piece))
+            break
+        try:
+            written += learn((before if not n else []) + piece, session_id, model, dry, verbose, session_date, script)
+        except Exception as exc:             # whatever it was, count the try, or it runs for ever
+            log_line("memory-capture.log", "ERROR", (session_id or "?")[:8], str(exc)[:200])
+            if verbose:
+                print("capture failed, it will be tried again: %s" % exc)
+            if not dry:
+                note_progress(path, done, size, tries + 1, str(exc))
+            return written
+        n += 1
+        done = piece[-1].end
+        if not dry:
+            note_progress(path, done, size if done >= turns[-1].end else done)
+    if not dry and not n:
+        note_progress(path, done, size)      # looked at, too little to learn from yet
+    return written
+
+
+def catch_up(limit=4, model="haiku", verbose=True, again=False):
+    """Sessions that were never learned from, or not to the end. Yours only, oldest first."""
+    import sessions
+    folder, now, todo = sessions.TRANSCRIPT_DIR, time.time(), []
+    con = connect()
+    con.executescript(STATE)
+    if again:                                # asked for by hand: the ones given up on too
+        con.execute("UPDATE learned SET tries=1, ts=0 WHERE tries>0")
+        con.commit()
+    know = {r[0]: r[1:] for r in con.execute("SELECT sid, seen, tries, ts FROM learned")}
+    if get_meta(con, "learned_from") is None:
+        # The first pass draws the line: what is on disk now was handled the old way.
+        for name in os.listdir(folder) if os.path.isdir(folder) else []:
+            path = os.path.join(folder, name)
+            if name.endswith(".jsonl") and name[:-6] not in know:
+                size = os.path.getsize(path)
+                if now - os.path.getmtime(path) < IDLE:      # still open: its last part is not learned yet
+                    size = max(0, size - 6 * 1024 * 1024)
+                con.execute("INSERT INTO learned(sid, path, done, seen, ts) VALUES (?,?,?,?,?)",
+                            (name[:-6], path, size, size, now))
+        set_meta(con, "learned_from", now)
+        con.commit()
+        con.close()
+        return 0
+    con.commit()
+    con.close()
+    for name in os.listdir(folder) if os.path.isdir(folder) else []:
+        path = os.path.join(folder, name)
+        if not name.endswith(".jsonl"):
+            continue
+        mtime, size = os.path.getmtime(path), os.path.getsize(path)
+        seen, tries, ts = know.get(name[:-6], (0, 0, 0))
+        if (now - mtime < IDLE or now - mtime > CATCH_UP_DAYS * 86400 or size <= seen and not tries
+                or tries >= TRIES or tries and now - ts < 3600 * 2 ** (tries - 1) or said.scripted(path)):
+            continue
+        todo.append((mtime, path))
+    for _m, path in sorted(todo)[:limit]:
+        run(path, sid_of(path), model=model, verbose=verbose, most=3)
+    if verbose:
+        print("%d session(s) waited to be learned from, %d read" % (len(todo), min(limit, len(todo))))
+    return min(limit, len(todo))
+
+
+def lost():
+    """Sessions given up on after several tries. Shown at the start of a session."""
+    con = connect()
+    con.executescript(STATE)
+    rows = con.execute("SELECT sid, error FROM learned WHERE tries>=?", (TRIES,)).fetchall()
+    con.close()
+    return rows
+
+
+def learn(turns, session_id="", model="haiku", dry=False, verbose=True, session_date="", script=False):
+    """One reading of one piece of conversation."""
+    text, n_turns = said.render(turns), len(turns)
+    moment = session_date or turns[-1].at or turns[-1].day
+    session_date = session_date or turns[-1].day
+    props, facts = propose_all(text, n_turns, model=model, session_date=session_date)
+    if script:                               # nobody was talking, so nothing personal was said
+        facts, RENAMES[:] = [], []
+
+    if RENAMES and not dry:
+        with MemoryLock():
+            for r in RENAMES:
+                if take_rename(r, text, session_date or time.strftime("%Y-%m-%d")):
+                    con = connect()
+                    audit(con, "rename", "%s -> %s" % (r["from"], r["to"]), str(r.get("evidence"))[:200], "capture")
+                    con.commit()
+                    con.close()
+                    log_line("memory-capture.log", "RENAME", (session_id or "?")[:8], "%s -> %s" % (r["from"], r["to"]))
+            fold_names()
+
+    fact_log, ended = [], []
     if facts and not dry:
         with MemoryLock():
             con = connect()
             for f in facts:
-                fname, status = write_fact(f, session_date=session_date, session_id=session_id)
+                fname, status = write_fact(f, session_date=session_date, session_id=session_id, turns=turns)
                 if fname and status in ("new", "changed", "confirmed"):
                     audit(con, "fact-" + status, fname,
                           ("%s = %s" % (f.get("attribute"), f.get("value")))[:200], "capture")
                 fact_log.append("%s:%s" % (status, fname or f.get("attribute")))
+                if fname and status in ("new", "changed", "confirmed") and isinstance(f.get("replaces"), list):
+                    from_ = said.source(f.get("evidence"), turns)
+                    ended.append((fname, [str(x) for x in f["replaces"]][:6], from_.text[:600] if from_ else ""))
             con.commit()
             con.close()
+        if ended:
+            import curate
+            for fname, others, quote in ended:
+                for old in curate.replaced_now(fname, others, quote):
+                    fact_log.append("ended:%s" % old)
         log_line("memory-capture.log", "FACTS", (session_id or "?")[:8], "|".join(fact_log))
         if verbose:
             for x in fact_log:
@@ -597,6 +1034,8 @@ def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True, 
     with MemoryLock():
         con = connect()
         for p in props:
+            p, day = own_words(p, turns)
+            day = day or moment
             action = str(p.get("action", "new")).lower()
             if action == "update":
                 target = str(p.get("target", "")).strip()
@@ -605,7 +1044,7 @@ def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True, 
                 if dry:
                     written.append(("would-update", target))
                     continue
-                done = add_update(target, changed(p), day=session_date or None)
+                done = add_update(target, changed(p), day=day or None)
                 if done == "added":
                     audit(con, "update", target, detail[:300], "capture")
                 written.append(("update: " + done, target or "(unknown)"))
@@ -614,7 +1053,7 @@ def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True, 
             if dry:
                 written.append(("would-write", p.get("name")))
                 continue
-            fname, status = write_memory(p, session_id, session_date)
+            fname, status = write_memory(p, session_id, day)
             if fname:
                 audit(con, "capture", fname, (p.get("why") or "")[:200], "capture")
                 written.append(("new", fname))
@@ -622,7 +1061,7 @@ def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True, 
                 # Same subject already on disk: say it under that note rather
                 # than writing a fourth file about it.
                 twin = status[len("duplicate of "):]
-                done = add_update(twin, changed(p), day=session_date or None)
+                done = add_update(twin, changed(p), day=day or None)
                 if done == "added":
                     audit(con, "update", twin, (p.get("description") or "")[:300], "capture")
                 written.append(("same subject, " + done, twin))
@@ -650,9 +1089,7 @@ def past_sessions(folder, done, limit):
         path = os.path.join(folder, name)
         if name[:-6] in done:
             continue
-        with open(path, encoding="utf-8", errors="ignore") as fh:
-            head = fh.read(20000)
-        if '"entrypoint":"sdk' in head.replace(" ", ""):
+        if said.scripted(path):
             continue
         text, n_turns = read_session(path)
         if n_turns >= MIN_TURNS and len(text) >= MIN_CHARS:
@@ -678,7 +1115,11 @@ def learn_past(limit, model="haiku"):
         day = time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(path)))
         sid = os.path.basename(path)[:-6]
         print("[%d/%d] %s" % (i, len(todo), day), flush=True)
-        run(path, sid, model=model, session_date=day)
+        note_progress(path, 0, 0)            # asked for by hand: from the start
+        run(path, sid, model=model, most=40)
+        if progress(path)[2]:
+            print("  it failed and stays on the list")
+            continue
         done.add(sid)
         with MemoryLock():
             con = connect()
@@ -701,6 +1142,10 @@ def main():
     p = sub.add_parser("past", help="learn from sessions already on disk")
     p.add_argument("limit", nargs="?", type=int, default=10)
 
+    p = sub.add_parser("catchup", help="sessions that were missed or cut short")
+    p.add_argument("--limit", type=int, default=4)
+    p.add_argument("--again", action="store_true", help="also the ones given up on")
+
     sub.add_parser("pending")
     args = ap.parse_args()
 
@@ -710,6 +1155,10 @@ def main():
 
     if args.cmd == "past":
         learn_past(args.limit)
+        return 0
+
+    if args.cmd == "catchup":
+        catch_up(args.limit, again=args.again)
         return 0
 
     if args.cmd == "pending":

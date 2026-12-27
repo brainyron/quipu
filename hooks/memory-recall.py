@@ -40,7 +40,7 @@ try:
 except Exception:
     sys.exit(0)
 hosts.project_dir(EVENT)
-from memlib import LOG_DIR, MEM_ROOT, PERSON, STATE_ROOT, redact  # noqa: E402
+from memlib import LOG_DIR, MEM_ROOT, PERSON, STATE_ROOT, inert, redact  # noqa: E402
 import deliver  # noqa: E402
 from recall import relevant_update  # noqa: E402
 
@@ -162,7 +162,7 @@ def recent_turns(lines):
 def load_state(session_id):
     path = os.path.join(STATE_DIR, "%s.json" % session_id)
     try:
-        with open(path) as fh:
+        with open(path, encoding="utf-8") as fh:
             d = json.load(fh)
         return path, set(d.get("seen", [])), set(d.get("terms", []))
     except Exception:
@@ -173,7 +173,7 @@ def save_state(path, seen, terms):
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
         tmp = path + ".tmp"
-        with open(tmp, "w") as fh:
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump({"seen": sorted(seen), "terms": sorted(terms), "ts": time.time()}, fh)
         os.replace(tmp, path)
     except Exception:
@@ -195,7 +195,7 @@ def log(session_id, prompt, hits, note=""):
     try:
         d = LOG_DIR
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "memory-recall.log"), "a") as fh:
+        with open(os.path.join(d, "memory-recall.log"), "a", encoding="utf-8") as fh:
             fh.write("%s\t%s\t%s\t%s\t%s\n" % (
                 time.strftime("%Y-%m-%d %H:%M:%S"), (session_id or "?")[:8],
                 prompt[:90].replace("\t", " ").replace("\n", " "),
@@ -241,7 +241,7 @@ def main():
             [sys.executable, RECALL, "query", prompt[:1500],
              "--context", context[:4000],
              "--limit", str(LIMIT + 3), "--json"],
-            capture_output=True, text=True, timeout=MAX_SECONDS,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=MAX_SECONDS,
         )
         hits = json.loads(proc.stdout or "[]")
     except Exception:
@@ -312,6 +312,8 @@ def main():
             # warning from a dead file path. Say which.
             if flag.startswith("unverified:"):
                 note = " [UNVERIFIED: %s]" % flag.split(":", 1)[1].strip()
+            elif flag.startswith("outdated:"):
+                note = " [OUTDATED: %s]" % flag.split(":", 1)[1].strip()
             else:
                 note = " [STALE: %s]" % flag
         who = author_of(h["rel"])
@@ -324,7 +326,7 @@ def main():
         update = relevant_update(h["rel"], h.get("query_terms"))
         if update:
             snippet += " UPDATE %s" % update[:190]
-        line = "- **%s** (`%s`)%s: %s" % (h["title"], h["rel"], note, snippet)
+        line = "- **%s** (`%s`)%s: %s" % (h["title"], h["rel"], note, inert(snippet))
         if used + len(line) > BUDGET and lines:
             break
         used += len(line)

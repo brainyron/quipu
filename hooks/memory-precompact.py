@@ -50,7 +50,7 @@ def main():
         return 0
 
     os.makedirs(LOGDIR, exist_ok=True)
-    out = open(os.path.join(LOGDIR, "memory-precompact.out"), "a")
+    out = open(os.path.join(LOGDIR, "memory-precompact.out"), "a", encoding="utf-8")
     env = dict(os.environ)
     env.pop("QUIPU_CHILD", None)
     try:

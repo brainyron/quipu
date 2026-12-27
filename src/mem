@@ -43,6 +43,10 @@ rows = sorted(glob.glob(os.path.join(MEM_ROOT, 'fact_*.md')), key=os.path.getmti
 for p in rows:
     print('-', read_doc(p)[0].get('description', os.path.basename(p)))
 print('%d fact(s)' % len(rows))" ;;
+  catchup) "$PY" "$D/capture.py" catchup --again "$@" ;;
+  check)  "$PY" "$D/expired.py" "$@" ;;
+  names)  "$PY" "$D/names.py" "$@" ;;
+  outdated) "$PY" "$D/curate.py" outdated "$@" ;;
   who)    "$PY" "$D/profile.py" show ;;
   maintain) "$PY" "$D/maintain.py" "${1:-status}" ;;
   skill)  "$PY" "$D/skills.py" "$@" ;;

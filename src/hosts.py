@@ -22,12 +22,30 @@ import os
 import re
 import sys
 
+
+
+def utf8_streams():
+    """Windows opens these as cp1252: a curly quote in a message stopped the hook."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):    # pythonw has none, a test may swap them
+            pass
+
+
+utf8_streams()
+
 CURSOR_TOOLS = {"Shell": "Bash", "Terminal": "Bash", "ReadFile": "Read", "StrReplace": "Edit",
                 "EditFile": "Edit", "WriteFile": "Write"}
 PATCHED = re.compile(r"(?m)^\*\*\* (?:Update|Add|Delete) File: (.+)$")
 # What a host writes into the log as if the user had typed it.
 NOT_TYPED = ("<environment_context", "# AGENTS.md", "<user_instructions", "<permissions",
-             "<INSTRUCTIONS", "<turn_aborted", "<recalled-memory", "<skill")
+             "<INSTRUCTIONS", "<turn_aborted", "<recalled-memory", "<skill", "<task-notification",
+             "<system-reminder", "<local-command", "<command-", "<bash-", "<artifact-content-authored",
+             "<user-prompt-submit-hook", "[Request interrupted", "[SYSTEM NOTIFICATION",
+             "This session is being continued", "Caveat: The messages below", "Tool loaded.")
+REMINDERS = re.compile(r"\A\s*(?:<(system-reminder|recalled-memory|local-command-caveat)\b[^>]*>.*?</\1>\s*)+", re.S)
+COMMAND = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 WRAPPERS = re.compile(r"</?(?:user_query|user_message)>")
 
 
@@ -91,8 +109,20 @@ def answer(host, event, text):
     return json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
 
 
+def typed(row):
+    """False for a user line nobody typed: a summary, a reminder, another agent, a finished job.
+
+    One real log held 414 of them, and every one was being read as the operator."""
+    origin = row.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    return not (row.get("isMeta") or row.get("isCompactSummary") or row.get("isSidechain")
+                or kind not in (None, "human"))
+
+
 def turn_of(row):
     """(role, text) of one session log line from any of the three, or None."""
+    if row.get("type") == "user" and not typed(row):
+        return None
     if row.get("type") == "response_item":                       # Codex
         row = row.get("payload") or {}
         if row.get("type") != "message":
@@ -109,6 +139,12 @@ def turn_of(row):
     if isinstance(content, list):
         content = " ".join(c.get("text", "") for c in content if isinstance(c, dict)
                            and c.get("type") in ("text", "input_text", "output_text"))
-    if not isinstance(content, str) or content.lstrip().startswith(NOT_TYPED):
+    if not isinstance(content, str):
+        return None
+    content = REMINDERS.sub("", content)         # what the harness put in front of typed words
+    args = COMMAND.search(content) if content.lstrip().startswith("<command-") else None
+    if args and args.group(1).strip():
+        content = args.group(1)                  # what was typed after a slash command
+    if not content.strip() or content.lstrip().startswith(NOT_TYPED):
         return None
     return role, WRAPPERS.sub(" ", content)

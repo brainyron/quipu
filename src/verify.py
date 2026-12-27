@@ -81,7 +81,7 @@ def _run(argv, timeout=CMD_TIMEOUT):
     if not shutil.which(argv[0]) and not os.path.exists(argv[0]):
         return None, "%s not installed" % argv[0]
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, "timed out"
     except OSError as exc:

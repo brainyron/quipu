@@ -61,7 +61,9 @@ last ten, one model call each.
 **What it uses.** Saving and tidying notes are model calls through `claude -p`, or
 `codex exec` if you only have Codex, after a session ends and in the background. On a Claude subscription that is plan
 usage. On an API key it is metered. `QUIPU_BACKGROUND=off` stops the background
-part. There is no telemetry.
+part. There is no telemetry. New in 1.5.0: a conversation is read to its end, in pieces, so a
+long one takes several calls instead of one (six at most when a session ends), and once a day
+the facts that changed are checked against each other with Sonnet, for ten subjects at most.
 
 ## What you get
 
@@ -72,7 +74,11 @@ part. There is no telemetry.
 - **It reads your git history.** When a file opens, the commit that explains why it is the
   way it is comes with it, and Quipu says so if a later change undid it.
 - **It keeps up when things change.** A new value goes on top with its date, the old
-  one stays below as history.
+  one stays below as history. Change it twice in one day and the one you said last wins.
+- **It knows who said it.** Your words, the assistant's, a pasted text and a script are kept
+  apart. A fact needs a quote that is really in the conversation, or it is not saved.
+- **It catches an old price on its way out.** If an answer uses an amount or an address that
+  ended, Claude is told once, with the one in use now.
 - **You never wait for it.** No model runs between you and the answer. Recall takes
   about a tenth of a second.
 - **It knows when to stay quiet.** "ok, go ahead" gets nothing.
@@ -133,6 +139,18 @@ in the background  index, enrich, resolve contradictions, check claims are still
   value stays below with its dates. By default it keeps to work: where someone
   is based, their role, their standing preferences. The prompt keeps health,
   family and money out unless you set `QUIPU_FACTS_SCOPE=personal`.
+- **Who said it, and when** ([`src/said.py`](src/said.py)). The model proposes a fact with a
+  quote. Plain code then finds that quote in the conversation, and the message it sits in
+  decides who said it and at what minute. No quote, no fact. A chat that a program started
+  never teaches anything about you.
+- **Nothing lost** ([`src/capture.py`](src/capture.py)). A session that ended while the model
+  was busy, or with the lid closed, is tried again later. Long ones are read to the end.
+- **Renames** ([`src/names.py`](src/names.py)). Say that a product is now called something
+  else and its history joins under the new name. The old name still finds it.
+- **The last look** ([`hooks/memory-check.py`](hooks/memory-check.py)). A finished answer, and a
+  message about to be sent through a connected tool, is checked for amounts and addresses that
+  ended. No model. It speaks once per value and session, because a memory can be wrong too. In
+  our 6,000 past answers it raised one false alarm. Claude Code only.
 - **Enrichment** ([`src/enrich.py`](src/enrich.py)). An offline pass writes the
   words someone would actually type to reach each memory, so "am I about to
   break production" finds a note about deploy safety.
@@ -202,7 +220,7 @@ The score is how many times the agent has to be corrected per bug, 5 at most. Lo
 
 Fixed right the first time: 40% without memory, 64% with the picker off, 92% with it on. With
 it on, one bug took 29 seconds instead of 72, and $0.15 of model use instead of $0.36, because an agent that knows the
-answer does not go looking for it. Claude Sonnet 5, three runs of everything, 549 in all.
+answer does not go looking for it. Claude Sonnet 5, three runs of everything, 549 in all, measured on version 1.4.
 
 **Against Claude Code's own memory.** Claude Code can save notes by itself, and in the rows above
 it had nothing saved. So on the 33 bugs that came from conversations, we first let Claude have
@@ -319,6 +337,13 @@ mem verify                       check every claim against the real world
 mem past 10                      learn from the last ten sessions already on disk
 mem picker on|off|status         the background picker
 mem undo <file>                  revert a supersession or a stale flag
+mem names                        every rename, and every official note
+mem names rename "Old" "New"     one thing, new name: histories join, the old name still finds it
+mem names official X note.md     this note wins when another one about X disagrees
+mem names alike                  names that may be one person or company, for you to decide
+mem outdated [subject]           mark facts that were replaced under another label
+mem check "text"                 does this text use a price or address that ended?
+mem catchup                      learn from sessions that were missed or failed
 mem maintain                     when each background job last ran
 ```
 
@@ -357,7 +382,7 @@ already stored; delete those notes yourself.
 
 ## Tests
 
-`python3 tests/test_memory.py` runs in under a second, with no model and no
+`python3 tests/test_memory.py` runs in a few seconds, with no model and no
 network, in a throwaway folder.
 
 ## Design rules

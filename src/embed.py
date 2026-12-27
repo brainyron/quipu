@@ -215,8 +215,8 @@ class StaticModel:
         tensors = _load_safetensors(os.path.join(d, "model.safetensors"))
         key = "embeddings" if "embeddings" in tensors else next(iter(tensors))
         self.table = np.asarray(tensors[key], dtype=np.float32)
-        self.tok = WordPiece(json.load(open(os.path.join(d, "tokenizer.json"))))
-        cfg = json.load(open(os.path.join(d, "config.json")))
+        self.tok = WordPiece(json.load(open(os.path.join(d, "tokenizer.json"), encoding="utf-8")))
+        cfg = json.load(open(os.path.join(d, "config.json"), encoding="utf-8"))
         self.normalize = cfg.get("normalize", True)
         self.dim = int(self.table.shape[1])
 

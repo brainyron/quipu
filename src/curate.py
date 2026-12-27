@@ -32,6 +32,8 @@ Usage:
 """
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import sys
@@ -40,11 +42,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import capture  # noqa: E402
+import names  # noqa: E402
 import recall  # noqa: E402
+import said  # noqa: E402
 import verify  # noqa: E402
 from memlib import (  # noqa: E402
     MEMORY_MD, MEMORY_MD_MAX_BYTES, MEMORY_MD_MAX_LINES, MEM_ROOT,
-    LLMError, MemoryLock, audit, claude_json, connect, log_line, read_doc,
+    LLMError, MemoryLock, audit, claude_json, connect, get_meta, log_line, read_doc, set_meta,
     walk_memory, write_atomic,
 )
 
@@ -219,6 +224,8 @@ def pass_staleness(con, dry=False):
                 missing.append(target)
         row = con.execute("SELECT stale_note FROM doc WHERE rel=?", (rel,)).fetchone()
         existing = row[0] if row else ""
+        if (existing or "").startswith(NOTE_FLAG):
+            continue                        # a stronger warning than a moved file
         if missing:
             note = "%d referenced path(s) gone: %s" % (
                 len(missing), ", ".join(os.path.basename(p) for p in missing[:3]))
@@ -243,6 +250,236 @@ def pass_orphans(con, dry=False):
     if n and not dry:
         con.execute("DELETE FROM enrich WHERE hash NOT IN (SELECT hash FROM doc)")
     return n
+
+
+# ---------------------------------------------------------------- outdated facts
+
+OUTDATED = """Below is everything a memory store holds about ONE subject: %s.
+%s
+Each line is: label = value (as of date).
+
+List every line that is OUTDATED: another line%s says what is true NOW about the
+very same thing, so anyone who reads the outdated line alone is misled.
+
+Outdated:
+- the same price, plan, status or name recorded again later under another label
+  with a different value
+- a plan or offer that a later line says was replaced, removed or closed
+
+NOT outdated, leave these out:
+- two lines that can both be true: different products, places, people, currencies,
+  or old customers and new customers
+- a line about the past that says it is about the past ("legacy", "until", "was")
+- a line that adds detail, or a plan for the future
+- a line naming several things of which only some have changed
+- the same value said twice
+- anything you are not sure about
+
+Return {"outdated": [{"old": label, "by": label, "why": under 120 characters,
+"confidence": 0.0 to 1.0}]}. "by" is the label of the line that is right now%s.
+Copy labels exactly. An empty list is a good answer.
+
+%s"""
+OUTDATED_MIN = 0.85
+OUTDATED_LINES = 150         # lines per question; a longer list gets skimmed
+OUTDATED_SUBJECTS = 10       # subjects re-read per run, the most recently changed first
+OUTDATED_MODEL = "sonnet"    # on one subject with 290 lines it found 33 of these where haiku found 7
+NOTE_FLAG = "outdated: "
+
+
+def subject_facts(con, known):
+    """{subject: {label: (rel, value, as of)}}, facts by today's name."""
+    subjects = {}
+    for path, rel, _mtime in walk_memory():
+        base = os.path.basename(rel)
+        if not base.startswith("fact_") or "__" not in base:
+            continue
+        cur, as_of, _h, _e = capture._read_fact(path)
+        if not cur:
+            continue
+        entity, attribute = base[5:-3].replace("_", "-").split("--", 1)
+        subjects.setdefault(names.canonical(entity, known), {})[attribute] = (rel, cur, as_of)
+    # An official note also outranks whole notes about its subject, not only facts.
+    for entity in known["official"]:
+        for rel, name, descr, mtime in con.execute(
+                "SELECT rel, name, descr, mtime FROM doc WHERE kind IN ('project','reference') "
+                "AND rel NOT LIKE '%/%'"):
+            if rel != known["official"][entity] and names.mentions(name.replace("_", "-"), entity, known):
+                subjects.setdefault(entity, {})["note:" + rel[:-3]] = (
+                    rel, descr[:220], time.strftime("%Y-%m-%d", time.localtime(mtime)), descr)
+    return subjects
+
+
+def keep_as_is(con, part):
+    """A mark somebody took off stays off for as long as the note says the same."""
+    for rel, descr in con.execute("SELECT rel, descr FROM doc WHERE rel LIKE ? AND "
+                                  "(superseded_by<>'' OR stale_note<>'')", ("%" + part + "%",)).fetchall():
+        set_meta(con, "outdated-keep:" + rel, descr)
+
+
+def pass_outdated(con, model=claude_json, llm=OUTDATED_MODEL, limit=OUTDATED_SUBJECTS, only=None, dry=False):
+    """Facts that stopped being true under a label nobody updated.
+
+    A fact replaces an older one only when both carry the same label. "Restaurant
+    plan price" and "current plan prices" are one price under two labels, so the
+    first stayed current for weeks. Everything known about a subject is read
+    together, twice, in opposite orders, and only what both readings name is
+    marked. Marked, not deleted: `mem undo` brings it back, and so does a new value.
+
+    A whole note is only labelled, never put behind another one: a note whose status
+    is old can still carry the rule that matters (2026-12-26, a "ship only on my
+    word" rule sat under an old release status).
+    """
+    known, done = names.load(), 0
+    todo = []
+    for rel, descr in con.execute("SELECT rel, descr FROM doc WHERE stale_note LIKE ?", (NOTE_FLAG + "%",)).fetchall():
+        if get_meta(con, "outdated-note:" + rel) != descr and not dry:       # rewritten since
+            con.execute("UPDATE doc SET stale_note='' WHERE rel=?", (rel,))
+    for entity, facts in subject_facts(con, known).items():
+        official, text = known["official"].get(entity), ""
+        if official:
+            try:
+                text = read_doc(os.path.join(MEM_ROOT, official))[1].strip()[:9000]
+            except OSError:
+                official = None
+        if only and entity != names.canonical(only, known) or len(facts) + bool(official) < 2:
+            continue
+        sig = hashlib.sha1(json.dumps([sorted(f[:2] for f in facts.values()), text]).encode("utf-8")).hexdigest()
+        if get_meta(con, "outdated:" + entity) != sig:
+            todo.append((max(f[2] for f in facts.values()), entity, facts, official, text, sig))
+    flagged = {r[0] for r in con.execute("SELECT rel FROM doc WHERE superseded_by<>'' OR stale_note LIKE ?",
+                                         (NOTE_FLAG + "%",))}
+    con.commit()                             # hold no lock while the model reads
+
+    def read(job):
+        _newest, entity, facts, official, text, _sig = job
+        live = {a: f for a, f in facts.items() if f[0] not in flagged}
+        try:
+            return live, _outdated_twice(entity, live, official, text, model, llm)
+        except LLMError as exc:
+            log_line("memory-curate.log", "ERROR", "outdated %s: %s" % (entity, str(exc)[:160]))
+            return live, None
+
+    todo = sorted(todo, key=lambda j: j[:2], reverse=True)[:limit]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        answers = list(pool.map(read, todo))
+    for (_newest, entity, facts, official, _text, sig), (live, agreed) in zip(todo, answers):
+        if agreed is None:
+            continue
+        for old, (by, why) in agreed.items():
+            rel, keep = live[old][0], official if by == "OFFICIAL" else live[by][0]
+            says = con.execute("SELECT descr FROM doc WHERE rel=?", (rel,)).fetchone()
+            if says and get_meta(con, "outdated-keep:" + rel) == says[0]:
+                continue
+            if not dry and not old.startswith("note:") and not (
+                    _still(rel, live[old][1]) and (by == "OFFICIAL" or _still(keep, live[by][1]))):
+                continue                     # it changed while the model was reading
+            done += 1
+            if dry:
+                print("   outdated  %-52s = %-44s <- %s  (%s)" % (old[:52], live[old][1][:44], by, why[:90]))
+                continue
+            if old.startswith("note:"):
+                con.execute("UPDATE doc SET stale_note=? WHERE rel=?",
+                            (NOTE_FLAG + "%s See %s" % (why.rstrip(".") + ".", keep), rel))
+                set_meta(con, "outdated-note:" + rel, facts[old][3])
+            else:
+                con.execute("UPDATE doc SET superseded_by=? WHERE rel=? AND superseded_by=''", (keep, rel))
+            audit(con, "outdated", rel, "superseded by %s: %s" % (keep, why), "model")
+        if not dry:
+            set_meta(con, "outdated:" + entity, sig)
+            con.commit()
+    return done
+
+
+def _still(rel, value):
+    """Does the note still say what the model judged? A session may have changed it meanwhile."""
+    import capture
+    return capture._same(capture._read_fact(os.path.join(MEM_ROOT, rel))[0], value)
+
+
+def replaced_now(rel, others, quote="", model=claude_json, llm=OUTDATED_MODEL):
+    """A fact just learned may end others filed under another label. Ask at once, not tonight.
+
+    What was said comes along, because two labels alone do not tell whether they are one
+    price. The session's own reading only names candidates; the same two readings as the
+    daily pass decide, over those few facts, and only an older fact can end."""
+    import capture
+    entity, attribute = rel[5:-3].replace("_", "-").split("--", 1)
+    cur, as_of, _h, _e = capture._read_fact(os.path.join(MEM_ROOT, rel))
+    live, con = {attribute: (rel, cur, as_of)}, connect()
+    for name in others:
+        path = capture.fact_path(entity, name.split("/")[-1].strip())
+        old, base = capture._read_fact(path), os.path.basename(path)
+        row = con.execute("SELECT superseded_by, descr FROM doc WHERE rel=?", (base,)).fetchone()
+        if base != rel and old[0] and not said.earlier(as_of, old[1]) and not (row and row[0]) and not (
+                row and get_meta(con, "outdated-keep:" + base) == row[1]):
+            live[names.key(name.split("/")[-1])] = (base, old[0], old[1])
+    con.close()
+    if len(live) < 2:
+        return []
+    try:
+        agreed = _outdated_twice(entity, live, None, quote, model, llm)
+    except LLMError as exc:
+        log_line("memory-curate.log", "ERROR", "replaced %s: %s" % (rel, str(exc)[:160]))
+        return []                        # the daily pass will look again
+    ended = []
+    with MemoryLock():
+        con = connect()
+        for old, (by, why) in agreed.items():
+            if by != attribute or old == attribute or not _still(live[old][0], live[old][1]) or not _still(rel, cur):
+                continue
+            con.execute("UPDATE doc SET superseded_by=? WHERE rel=? AND superseded_by=''", (rel, live[old][0]))
+            audit(con, "outdated", live[old][0], "superseded by %s: %s" % (rel, why), "model")
+            ended.append(live[old][0])
+        con.commit()
+        con.close()
+    return ended
+
+
+def _outdated_twice(entity, live, official, text, model, llm):
+    """{old label: (label that is right, why)} named by both readings."""
+    rows = sorted(live.items(), key=lambda kv: kv[1][2], reverse=True)
+    agreed = {}
+    for i in range(0, len(rows), OUTDATED_LINES):
+        part, found = rows[i:i + OUTDATED_LINES], []
+        if i:                      # the newest facts are what the older ones are judged by
+            part = rows[:OUTDATED_LINES // 3] + part
+        for order in (part, part[::-1]):
+            prompt = OUTDATED % (
+                entity,
+                "\nTHE OFFICIAL NOTE, written from the real thing. It is right wherever a line disagrees:\n%s\n" % text
+                if official else "\nJUST SAID, about the newest line:\n\"%s\"\n" % text if text else "",
+                " or the official note" if official else "",
+                ', or "OFFICIAL" for the official note' if official else "",
+                "\n".join("%s = %s (as of %s)" % (a, f[1], f[2] or "unknown") for a, f in order))
+            data = model(prompt, model=llm, timeout=420, system=SYSTEM)
+            hits = {}
+            for x in (data.get("outdated") or []) if isinstance(data, dict) else []:
+                old, by = str(x.get("old") or ""), str(x.get("by") or "")
+                try:
+                    sure = float(x.get("confidence") or 0) >= OUTDATED_MIN
+                except (TypeError, ValueError):
+                    sure = False
+                right = by == "OFFICIAL" and official or (
+                    by in live and by != old and not by.startswith("note:") and not said.earlier(live[by][2], live.get(old, ("", "", "9"))[2]))
+                if sure and old in live and right:
+                    hits[old] = (by, str(x.get("why") or "")[:160])
+            found.append(hits)
+            if not hits:
+                break
+        if len(found) == 2:
+            agreed.update({a: found[0][a] for a in found[0] if a in found[1]})
+    # Never leave a fact replaced by one that is itself replaced.
+    for old in list(agreed):
+        by, seen = agreed[old][0], {old}
+        while by in agreed and by not in seen:
+            seen.add(by)
+            by = agreed[by][0]
+        if by in seen:
+            del agreed[old]
+        else:
+            agreed[old] = (by, agreed[old][1])
+    return agreed
 
 
 # ---------------------------------------------------------------- model pass
@@ -273,6 +510,12 @@ def candidate_pairs(con, limit=None):
         if len(parts) == 2:
             settled.add(tuple(sorted(parts)))
 
+    # Nor does a pair the model already found fine, until one of the two changes. The
+    # sweep starts at the newest notes, so without this the old ones were never reached.
+    con.execute("CREATE TABLE IF NOT EXISTS pair_seen (a TEXT, b TEXT, sig TEXT, PRIMARY KEY(a, b))")
+    sigs = dict(con.execute("SELECT rel, hash FROM doc"))
+    settled.update((a, b) for a, b, sig in con.execute("SELECT a, b, sig FROM pair_seen")
+                   if sig == "%s %s" % (sigs.get(a), sigs.get(b)))
     seen, pairs = set(settled), []
     for rel, name, _kind, _mtime, summary, topics in docs:
         probe = " ".join([name.replace("_", " "), summary, topics]).strip()
@@ -336,6 +579,14 @@ def check_batch(batch, model):
 def apply_verdict(con, v, dry=False):
     """Return a short action string, or None when nothing is done."""
     if v["verdict"] not in ("contradict", "duplicate"):
+        # Judged without a summary is not judged yet.
+        ready = all(con.execute("SELECT 1 FROM doc d JOIN enrich e ON e.hash=d.hash WHERE d.rel=? AND e.summary<>''",
+                                (r,)).fetchone() for r in (v["a"], v["b"]))
+        if not dry and v["verdict"] and ready:
+            a, b = sorted((v["a"], v["b"]))
+            sig = "%s %s" % tuple((con.execute("SELECT hash FROM doc WHERE rel=?", (r,)).fetchone() or [None])[0] for r in (a, b))
+            con.execute("CREATE TABLE IF NOT EXISTS pair_seen (a TEXT, b TEXT, sig TEXT, PRIMARY KEY(a, b))")
+            con.execute("INSERT OR REPLACE INTO pair_seen VALUES (?,?,?)", (a, b, sig))
         return None
 
     keep = drop = None
@@ -650,6 +901,11 @@ def write_review_md(dry=False):
 
 
 def run(limit=400, model="haiku", workers=4, batch_size=6, dry=False, verbose=True):
+    if not dry:
+        with MemoryLock():                  # facts another machine still filed under an old name
+            moved = capture.fold_names()
+        if moved and verbose:
+            print("names: %d fact note(s) moved to the name in use" % moved)
     recall.build_index()
     con = connect()
     t0 = time.time()
@@ -674,6 +930,10 @@ def run(limit=400, model="haiku", workers=4, batch_size=6, dry=False, verbose=Tr
     except Exception as exc:
         if verbose:
             print("verification pass skipped: %s" % str(exc)[:120])
+
+    outdated = pass_outdated(con, dry=dry)
+    if verbose:
+        print("outdated facts: %d marked" % outdated)
 
     pairs = candidate_pairs(con, limit=limit)
     if verbose:
@@ -740,6 +1000,12 @@ def main():
     p = sub.add_parser("compact")
     p.add_argument("--dry-run", action="store_true")
 
+    p = sub.add_parser("outdated", help="facts replaced under another label")
+    p.add_argument("subject", nargs="?")
+    p.add_argument("--model", default=OUTDATED_MODEL)
+    p.add_argument("--limit", type=int, default=OUTDATED_SUBJECTS)
+    p.add_argument("--dry-run", action="store_true")
+
     sub.add_parser("check")
 
     p = sub.add_parser("review")
@@ -761,6 +1027,14 @@ def main():
     if args.cmd == "run":
         run(limit=args.limit, model=args.model, workers=args.workers,
             batch_size=args.batch, dry=args.dry_run)
+        return 0
+
+    if args.cmd == "outdated":
+        recall.build_index()
+        con = connect()
+        n = pass_outdated(con, llm=args.model, limit=args.limit, only=args.subject, dry=args.dry_run)
+        con.close()
+        print("%d fact(s) %s outdated" % (n, "would be marked" if args.dry_run else "marked"))
         return 0
 
     if args.cmd == "stale":
@@ -855,6 +1129,7 @@ def main():
     if args.cmd == "undo":
         with MemoryLock():
             con = connect()
+            keep_as_is(con, args.rel)
             cur = con.execute(
                 "UPDATE doc SET superseded_by='', stale_note='' WHERE rel LIKE ?",
                 ("%" + args.rel + "%",))

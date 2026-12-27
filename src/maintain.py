@@ -53,6 +53,8 @@ JOBS = [
     # incremental run every ten minutes is a fraction of a second.
     ("embed",    ["sessions.py", "embed"],                         10 * 60,   300),
     ("embeddoc", ["recall.py", "embed"],                           10 * 60,   120),
+    # What a session end missed: a busy model, a closed laptop, a session that crashed.
+    ("catchup",  ["capture.py", "catchup"],                        30 * 60, 20 * 60),
     ("enrich",   ["enrich.py", "run", "--batch", "8", "--workers", "3"], 20 * 60, 20 * 60),
     ("verify",   ["verify.py", "run"],                             DAY,       15 * 60),
     ("curate",   ["curate.py", "run", "--limit", "200"],           DAY,       30 * 60),
@@ -64,7 +66,7 @@ JOBS = [
 # A secondary machine (QUIPU_ROLE other than primary) indexes its own sessions
 # and builds its own profile. Curation, verification and skill detection judge
 # the WHOLE store, so they run on the primary only.
-MEMBER_JOBS = {"sessions", "embed", "embeddoc", "enrich", "profile"}
+MEMBER_JOBS = {"sessions", "catchup", "embed", "embeddoc", "enrich", "profile"}
 
 
 def due_jobs():
@@ -113,7 +115,7 @@ def touch(name, retry_in=None):
     many seconds from now instead of a whole interval (a weekly job that
     fails would otherwise wait a full week to retry)."""
     os.makedirs(STAMPS, exist_ok=True)
-    with open(stamp_path(name), "w") as fh:
+    with open(stamp_path(name), "w", encoding="utf-8") as fh:
         fh.write(str(int(time.time())))
     if retry_in is not None:
         every = next((j[2] for j in JOBS if j[0] == name), None)
@@ -130,7 +132,7 @@ def run_job(name, argv, timeout):
         target = os.path.join(HERE, argv[0])
         runner = [PY, target]
         p = subprocess.run(runner + argv[1:],
-                           capture_output=True, text=True, timeout=timeout,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
                            cwd=HERE, env=env)
         ok = p.returncode == 0
         tail = (p.stdout or p.stderr or "").strip().splitlines()
@@ -146,7 +148,7 @@ def run_job(name, argv, timeout):
 
 def run(force_all=False, verbose=True):
     os.makedirs(STATE_ROOT, exist_ok=True)
-    lock = open(LOCK, "w")
+    lock = open(LOCK, "w", encoding="utf-8")
     try:
         flock_nb(lock)
     except IOError:
