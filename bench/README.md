@@ -1,7 +1,33 @@
 # Benchmarks
 
-Two tests: real bugs whose answer was decided earlier (sde-bench), and facts that change over
-time (MemConflict).
+Three tests: what is still known in a new session (ours), bugs whose answer was decided earlier
+(sde-bench), and facts that change over time (MemConflict).
+
+## What is still known in a new session
+
+[`memory_test.py`](memory_test.py) runs it, the cases are in
+[`memory_test_cases.json`](memory_test_cases.json), every answer of the published run in
+[`results/memory_test.json`](results/memory_test.json). It needs Claude Code and nothing else.
+
+```bash
+python3 memory_test.py run                # all 84 cases, about 10 minutes at -j 5
+python3 memory_test.py run --only changed # one kind
+```
+
+- **The same words for everybody.** The messages are typed into real Claude Code sessions with its
+  own memory on. Quipu then learns from the transcripts of those sessions. Its background jobs are
+  off, so the daily check of changed facts is not part of the result.
+- **The same clean folder.** What Claude wrote into the project while it was told all this is
+  removed before the question, because a README is not a memory. While Quipu answers, Claude's own
+  memory is off, so the two never help each other. In normal use they do.
+- **No approvals.** Quipu's `mem` command needs your permission the first time, and in this test nobody
+  gives it. What Quipu knows has to arrive by itself.
+- **The check is code.** `want` must be in the answer, `never` must not, and "I don't know" is wrong
+  whatever else is in the line.
+- **Open and sealed.** Cases with `"open": true` may be used while building. The published run used
+  the 36 whose number is 5, 6 or 7, sealed at the time: written before the run and run on a frozen
+  version. They have been read for faults since, so all 84 are open now, and the next measured
+  version gets new sealed ones.
 
 ## sde-bench: 61 bugs
 

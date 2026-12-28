@@ -54,6 +54,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import memlib  # noqa: E402
 import sessions as sessions_mod  # noqa: E402
 from memlib import (  # noqa: E402
     LLMError, MemoryLock, audit, claude_json, connect, log_line,
@@ -212,6 +213,7 @@ def write_draft(draft, note):
         "  source: autonomous-draft\n"
         "  drafted: %s\n"
         "  sessions_seen: %d\n"
+        "  store: %s\n"
         "  edits: 0\n"
         "---\n\n"
         "<!-- DRAFT. Inert: `disable-model-invocation: true` keeps this out of\n"
@@ -222,7 +224,7 @@ def write_draft(draft, note):
         "**Evidence checked:** %s\n\n"
         "%s\n"
         % (name, draft["description"].replace("\n", " ")[:200],
-           time.strftime("%Y-%m-%d"), int(draft.get("sessions_seen") or 0),
+           time.strftime("%Y-%m-%d"), int(draft.get("sessions_seen") or 0), memlib.MEM_ROOT,
            name, name, draft.get("prevents", ""), note, body)
     )
     with open(os.path.join(d, "SKILL.md"), "w", encoding="utf-8") as fh:
@@ -301,11 +303,21 @@ def detect(n_sessions=40, model="haiku", verbose=True):
     return written
 
 
-def pending():
+def pending(here=False):
+    """Drafts waiting for a yes. `here` leaves out what another project's sessions drafted:
+    the folder is shared by all of them, and each one used to announce everybody's."""
     if not os.path.isdir(DRAFT_DIR):
         return []
-    return sorted(d for d in os.listdir(DRAFT_DIR)
-                  if os.path.exists(os.path.join(DRAFT_DIR, d, "SKILL.md")))
+    out = []
+    for d in sorted(os.listdir(DRAFT_DIR)):
+        path = os.path.join(DRAFT_DIR, d, "SKILL.md")
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            store = re.search(r"^  store: (.+)$", fh.read(2000), re.M)
+        if not (here and store and store.group(1).strip() != memlib.MEM_ROOT):
+            out.append(d)
+    return out
 
 
 def promote(name):

@@ -47,7 +47,9 @@ from memlib import (  # noqa: E402
 
 MAX_NEW = 3
 MIN_TURNS = 2            # one long message and its answer can settle a rule
-MIN_CHARS = 500
+MIN_CHARS = 500          # said by anybody, or
+MIN_OWN_CHARS = 40       # by the operator: "the Team plan is 35 dollars now" is a whole session. With
+                         # only the first line the memory test (2026-12-28) lost half of its changed prices.
 SESSION_CHARS = 14000
 
 SYSTEM = (
@@ -97,14 +99,28 @@ def scoped_prompt():
 PROMPT = """Below is a conversation, the facts the store already holds, and the
 memories that already exist on related subjects.
 
-Return ONE JSON object with three arrays, "facts", "memories" and "renames".
+Return ONE JSON object with four arrays: "settled", "facts", "memories", "renames".
 Any may be empty; "memories" usually is and "renames" almost always is.
 
+== SETTLED, first ==
+Read the USER lines one by one, the short ones too. "settled" lists the exact words of
+every place where USER says how something of theirs IS: what it costs, its limit, its
+time or schedule, who is responsible, what is used or no longer used, how it is done,
+an exception, what was chosen and what was turned down, a new name. Next to a PASTED text
+"ours is 14 days" is about USER's own side, and is the part worth keeping. USER often says it in
+half a sentence while asking for a text ("we dropped X and use Y now, write the commit
+message"). Then take the quotes one at a time: each one becomes a fact, a memory or a
+rename below, unless it only matters inside this conversation or is already known. An
+empty list is the usual answer for a session that only did work.
+
 == FACTS ==
-A fact is a durable thing about a PERSON or an ORGANISATION that someone is
-likely to ask about later. The user counts (the person the assistant works
-for; call them "user" if the conversation never names them), and so do
-@@FACT_WHO@@.
+A fact is a durable thing about a PERSON, an ORGANISATION or a PRODUCT, SERVICE
+or EVENT of theirs that someone is likely to ask about later. The user counts
+(the person the assistant works for; call them "user" if the conversation never
+names them), and so do @@FACT_WHO@@.
+A price, limit, time, place, schedule, owner or name that the user settles for
+something they run is a fact about that thing, even when it is said in passing
+while asking for a text: entity "team-plan", attribute "price".
 
 Record a fact when this conversation STATES it for the first time, or CHANGES a
 known one. A change is the most valuable thing you can record: someone moved,
@@ -148,7 +164,10 @@ those belong to the fact they describe, not beside it. At most %d facts.
 A memory is written ONLY if it is:
   - a non-obvious fact that cost real effort to learn (a trap, a root cause, a
     counterintuitive behaviour of a tool or service)
-  - a decision and the reason behind it
+  - a decision about how something is done or built here, with the reason if one was
+    given. What the user settles in passing while asking for a text counts, and
+    so does an idea they turned down for another one
+  - a rule that has an exception, whole, with the exception
   - a standing preference or rule the user stated
   - a durable pointer (where a thing lives, what a credential is called)
 
@@ -673,6 +692,9 @@ def write_fact(fact, session_date="", session_id="", turns=None):
     when = (session_date or today)[:10]
     if turns is not None:
         from_ = said.source(evidence, turns)
+        if not from_:                        # a careless quote of something that really was said
+            evidence = said.sentence_with(value, entity + " " + attribute, turns)
+            from_ = said.source(evidence, turns, said.OPERATOR) if evidence else None
         if not from_:
             return None, "refused: nobody said it"
         if from_.who == said.SCRIPT:
@@ -882,6 +904,11 @@ def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True, 
                 pass
 
 
+def enough_said(turns):
+    return (sum(len(t.text) for t in turns) >= MIN_CHARS
+            or sum(len(t.text) for t in turns if t.who == said.OPERATOR) >= MIN_OWN_CHARS)
+
+
 def _run(path, session_id, model, dry, verbose, session_date, most):
     done, _seen, tries = progress(path)
     size = os.path.getsize(path)
@@ -896,7 +923,7 @@ def _run(path, session_id, model, dry, verbose, session_date, most):
     for piece in said.chunks(turns, SESSION_CHARS):
         if n >= most:
             break
-        small = len(piece) < MIN_TURNS or sum(len(t.text) for t in piece) < MIN_CHARS
+        small = len(piece) < MIN_TURNS or not enough_said(piece)
         if small and (done or n) and any(t.who == said.OPERATOR for t in piece):
             small = False                    # a short addition to a session already read counts
         if small:

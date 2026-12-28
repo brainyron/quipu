@@ -41,13 +41,28 @@ def main():
     except Exception:
         pass
 
+    # A small memory is read out; search needs a shared word and a small store has few.
+    try:
+        import memlib
+        import recall
+        listed = ""
+        if payload["host"] == "claude" and not os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"):
+            try:                             # Claude Code loads this file by itself
+                with open(os.path.join(memlib.MEM_ROOT, "MEMORY.md"), encoding="utf-8") as fh:
+                    listed = fh.read(25000)
+            except OSError:
+                pass
+        parts.append(recall.read_out(listed))
+    except Exception:
+        pass
+
     # A self-writing agent that writes silently is how you end up with fifty
     # skills nobody approved. Every inert draft is announced every session until
     # the user promotes or rejects it.
     try:
         import skills
         # Skill drafts are detected and promoted on the primary machine only.
-        waiting = skills.pending() if ROLE == "primary" else []
+        waiting = skills.pending(here=True) if ROLE == "primary" else []
         if waiting:
             lines = ["<skill-drafts-awaiting-review>",
                      "A procedure that keeps recurring was drafted as a skill. Drafts are "

@@ -203,6 +203,21 @@ def numbers(text):
     return out
 
 
+def sentence_with(value, about, turns):
+    """The operator's own sentence that holds this whole value and names what it is about,
+    or ''. Plain code looks, so a wrong quote does not lose a fact that really was said.
+    One place only, and none with a "not" in it: that one may be turning the value down."""
+    want, topic = set(words(value)), {w for w in words(about) if len(w) > 3}
+    found = []
+    for t in turns:
+        if t.who == OPERATOR and want:
+            for s in re.split(r"(?<=[.!?;,])\s+|\n+", t.text):
+                w = set(words(s))
+                if want <= w and topic & w and not NOT & w:
+                    found.append(s.strip()[:200])
+    return found[0] if len(set(found)) == 1 else ""
+
+
 def source(quote, turns, who=None):
     """The turn a quote comes from, or None when nobody said it.
 

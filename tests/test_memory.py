@@ -335,12 +335,95 @@ class WholeNote(unittest.TestCase):
         deliver.park("w1", turn, [{"rel": "project_export.md", "title": "export", "whole": True, "text": text}])
         self.assertIn("CRLF", deliver.after_tool("w1", "Grep", {}))
 
+    def test_without_a_picker_the_best_note_comes_whole_when_a_file_opens(self):
+        note("project_units.md", "Memory sizes are binary and disk sizes are decimal",
+             "Memory suffixes K, M, G are 1024 based. Disk suffixes M, G are 1000 based. "
+             "A disk size in K raises an error, because the vendor has no such unit. " + "More detail here. " * 8)
+        note("project_short.md", "Ship on Fridays", "Never on Mondays.")
+        deliver.start_turn("w2", "disk sizes come out wrong, please fix the parser")
+        deliver.mark_seen("w2", ["project_units.md", "project_short.md"])
+        deliver.shown_as_lines("w2", ["project_units.md"], ["project_units.md", "project_short.md"])
+        self.assertEqual(deliver.after_tool("w2", "Grep", {}), "", "no file yet, nothing to say")
+        out = deliver.after_tool("w2", "Read", {"file_path": "/repo/units.py"})
+        self.assertIn("a disk size in k raises an error", out.lower())
+        self.assertNotIn("project_short", out, "its line already said everything")
+        self.assertEqual(deliver.after_tool("w2", "Read", {"file_path": "/repo/other.py"}), "", "once")
+
+    def test_a_young_store_already_answers(self):
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, "memory"))
+            with open(os.path.join(home, "memory", "project_deploy.md"), "w") as fh:
+                fh.write("---\nname: project-deploy\ndescription: Deploy the shop with make ship, never by hand\n---\n\nmake ship runs the checks first.\n")
+            env = dict(os.environ, QUIPU_ROOT=os.path.join(home, "memory"), QUIPU_STATE=os.path.join(home, "state"))
+            ask = lambda q: json.loads(subprocess.run(  # noqa: E731
+                [sys.executable, os.path.join(HERE, "..", "src", "recall.py"), "query", q, "--json"],
+                env=env, capture_output=True, text=True).stdout or "[]")
+            self.assertTrue(ask("how do I deploy the shop"), "one note is a memory too")
+            self.assertEqual(ask("sounds good, please carry on with the colors"), [])
+
     def test_a_changed_number_is_a_correction(self):
         note("project_cap.md", "Backoff is capped at 60 seconds for every retry",
              "The retry backoff is capped at 60 seconds for every retry.")
         self.assertEqual(memlib.add_update("project_cap.md", "Backoff is capped at 30 seconds for every retry",
                                            "2026-07-01"), "added")
         self.assertTrue(picker.whole("project_cap.md", "x").startswith("CHANGED SINCE"))
+
+
+class SmallMemory(unittest.TestCase):
+    """What the memory test of 2026-12-28 found: the fact was on file and nobody was told."""
+
+    def start(self, home, **more):
+        env = dict({k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")},
+                   QUIPU_ROOT=os.path.join(home, "memory"), QUIPU_STATE=os.path.join(home, "state"),
+                   QUIPU_BACKGROUND="off", QUIPU_PERSON="someone", **more)
+        return subprocess.run([sys.executable, os.path.join(HERE, "..", "hooks", "memory-session-start.py")], env=env,
+                              input=json.dumps({"session_id": "s", "hook_event_name": "SessionStart", "cwd": home}),
+                              capture_output=True, text=True, encoding="utf-8").stdout
+
+    def write(self, home, rel, descr):
+        os.makedirs(os.path.join(home, "memory"), exist_ok=True)
+        with open(os.path.join(home, "memory", rel), "w", encoding="utf-8") as fh:
+            fh.write("---\nname: %s\ndescription: %s\n---\n\nBody.\n" % (rel[:-3], descr))
+
+    def test_a_small_memory_is_read_out_and_a_big_one_is_not(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.assertNotIn("project-memory", self.start(home), "nothing on file, nothing to say")
+            self.write(home, "fact_shop__hosting.md", "shop hosting: Frankfurt (since 2026-12-01).")
+            self.write(home, "project_listed.md", "Listed in the index file already")
+            with open(os.path.join(home, "memory", "MEMORY.md"), "w") as fh:
+                fh.write("- [x](project_listed.md): Listed\n")
+            out = self.start(home)
+            self.assertIn("Frankfurt", out)
+            self.assertNotIn("project_listed", out, "Claude Code loads that line by itself")
+            self.assertIn("project_listed", self.start(home, CLAUDE_CODE_DISABLE_AUTO_MEMORY="1"))
+            for i in range(recall.SMALL_MEMORY + 1):
+                self.write(home, "project_n%d.md" % i, "Note number %d" % i)
+            self.assertNotIn("project-memory", self.start(home), "a big memory searches")
+
+    def test_a_careless_quote_does_not_lose_what_was_said(self):
+        told = lambda text: said.sentence_with("14 days", "free-trial length", [said.from_text("USER: " + text)[0]])  # noqa: E731
+        self.assertIn("The trial is 14 days", told("So not 30. The trial is 14 days, no card needed."))
+        self.assertEqual(told("The trial will not be 14 days."), "")
+        self.assertEqual(told("Shipping takes 14 days."), "", "another subject")
+
+    def test_a_thing_asked_by_its_exact_name_is_found_in_a_big_memory(self):
+        far = [{"rel": "project_badger_vault.md", "title": "badger-vault", "score": 30.0, "cos": 0.4}]
+        for word, title, found in (("badger-vault", "badger-vault", True), ("quick", "quick-start", False)):
+            lex = [dict(far[0], title=title, query_terms=[word])]
+            with mock.patch.object(recall, "search", lambda *a, **k: lex), \
+                    mock.patch.object(recall, "search_hybrid", lambda *a, **k: [dict(lex[0])]), \
+                    mock.patch.object(recall, "pick_useful", lambda *a, **k: None):
+                self.assertEqual(bool(recall.search_ranked("anything")), found, word)
+
+    def test_a_draft_is_announced_in_its_own_project_only(self):
+        import skills
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(skills, "DRAFT_DIR", d):
+            for name, store in (("ours", memlib.MEM_ROOT), ("theirs", "/somewhere/else"), ("old", None)):
+                os.makedirs(os.path.join(d, name))
+                with open(os.path.join(d, name, "SKILL.md"), "w") as fh:
+                    fh.write("---\nname: %s\nmetadata:\n%s---\n" % (name, "  store: %s\n" % store if store else ""))
+            self.assertEqual(skills.pending(here=True), ["old", "ours"])
+            self.assertEqual(len(skills.pending()), 3)
 
 
 class OtherAgents(unittest.TestCase):

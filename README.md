@@ -2,10 +2,15 @@
 
 **Your coding agent forgets what you decided. Quipu remembers, and brings it back at the moment it matters.**
 
+Tell Claude Code a price, a rule or a new name today and ask in a new session tomorrow: in our test
+of 33 such questions, asked three times, it answered **85 of 99 right with Quipu as installed**, 21
+with [its own memory](#what-is-still-known-in-a-new-session) and 6 with none. We wrote those
+questions, and they are all in this repository.
+
 On a public test of 61 bugs whose right fix was decided earlier, Claude Code had to be corrected
 **0.84 times per bug with nothing saved and 0.08 with Quipu and its [picker](#the-picker) on**, or 0.42 with
 the picker off, which is how it installs. It also beat
-[Claude Code's own memory](#on-61-bugs). [The test](#on-61-bugs) and the code to repeat it are here.
+[Claude Code's own memory](#on-61-bugs) there. Both tests and the code to repeat them are here.
 
 Works in Claude Code and Codex, and in Cursor as a beta.
 
@@ -61,16 +66,20 @@ last ten, one model call each.
 **What it uses.** Saving and tidying notes are model calls through `claude -p`, or
 `codex exec` if you only have Codex, after a session ends and in the background. On a Claude subscription that is plan
 usage. On an API key it is metered. `QUIPU_BACKGROUND=off` stops the background
-part. There is no telemetry. New in 1.5.0: a conversation is read to its end, in pieces, so a
-long one takes several calls instead of one (six at most when a session ends), and once a day
-the facts that changed are checked against each other with Sonnet, for ten subjects at most.
+part. There is no telemetry. A conversation is read to its end, in pieces, so a long one takes
+several calls (six at most when a session ends). Since 1.6.0 a very short one is read too, one
+small call. Once a day the facts that changed are checked against each other with Sonnet, for
+ten subjects at most.
 
 ## What you get
 
 - **You say it once.** When a session ends, the decisions, traps and standing rules
   in it become short notes. Most sessions write nothing.
-- **It comes back by itself.** The right notes appear with your message, and again
-  when the agent opens a file one of them is about.
+- **It comes back by itself.** The right notes appear with your message as one line each. The
+  best two arrive in full when the agent opens a file, so the exception in the third sentence
+  is not lost.
+- **It works from the first note on.** While a project has 60 notes or fewer, they are simply read
+  out when a session starts, one line each. After that it searches.
 - **It reads your git history.** When a file opens, the commit that explains why it is the
   way it is comes with it, and Quipu says so if a later change undid it.
 - **It keeps up when things change.** A new value goes on top with its date, the old
@@ -202,6 +211,48 @@ in the background  index, enrich, resolve contradictions, check claims are still
 
 ## Results
 
+Three tests: what is still known in a new session, 61 bugs whose fix was decided earlier, and a
+public benchmark for facts that change. All three can be run again from [`bench/`](bench/README.md).
+
+### What is still known in a new session
+
+A person tells Claude Code something in a normal session: a price, a rule with an exception, a
+plan they turned down, a new name for a product. Later a new session gets one question about it.
+Claude Code's own memory was on in the first session, and Quipu learned from that same
+conversation, so both heard the same words. Plain code checks the answers, no model grades.
+
+| right answers, 33 questions, 3 rounds | no memory | Claude Code's own memory | **Quipu, as installed** |
+| --- | --- | --- | --- |
+| a rule, stated plainly | 0 of 9 | 5 of 9 | **9 of 9** |
+| said in passing while asking for a text | 0 of 9 | 0 of 9 | **5 of 9** |
+| changed in a later session | 0 of 9 | 0 of 9 | **9 of 9** |
+| changed several times in one day | 0 of 9 | 3 of 9 | **9 of 9** |
+| an idea that was turned down | 0 of 9 | 0 of 9 | **9 of 9** |
+| our value next to somebody else's pasted text | 0 of 9 | 0 of 9 | **6 of 9** |
+| asked by its new name | 0 of 9 | 0 of 9 | **8 of 9** |
+| the exception to a rule | 6 of 9 | 4 of 9 | **9 of 9** |
+| what it was before the change | 0 of 9 | 0 of 9 | **6 of 9** |
+| true for one thing, not for the other | 0 of 9 | 0 of 9 | **9 of 9** |
+| one of 320 notes already on file | 0 of 9 | **9 of 9** | 6 of 9 |
+| **all** | **6 of 99** | **21 of 99** | **85 of 99** |
+
+Read it honestly:
+
+- **We wrote the questions.** They look for what we think a memory should do. Every one of them is
+  [in the repository](bench/memory_test_cases.json), so judge them, and send better ones.
+- **These 36 cases were written before they were run, and run on a version that was already
+  frozen.** The 48 before them were used to find faults: there an earlier build got 35 of 66 right, and
+  Claude's own memory 16.
+- **Claude's own memory is right when it saves.** It saved something in 8 of the 90 conversations
+  and answered all 8. These are short sessions without a window (`claude -p`), where it may save
+  less than in your terminal.
+- **It lost one row.** With 320 notes on file Quipu stayed silent on one question three times. That
+  fault and two smaller ones were fixed after this run. The table shows the run, not the fix.
+- **The picker changed nothing here** (83 of 99). It is made for work on files, not for questions.
+- Three more cases put a made-up key or password into the conversation. Neither memory kept it.
+
+Claude Sonnet 5.6, December 2026. Every answer: [`results/memory_test.json`](bench/results/memory_test.json).
+
 ### On 61 bugs
 
 [sde-bench](https://github.com/vectorize-io/sde-bench) is 61 bugs where the obvious fix passes the
@@ -240,6 +291,8 @@ for answering customers, it remembered in 4 of 5 tries, and Quipu in 5 of 5.
 
 Read it honestly:
 
+- **It is a result of version 1.4.** 1.6.0 changed how notes are saved and shown, above all with
+  the picker off, and has not been through this test yet.
 - **It was made by the people behind Hindsight.** Their rows are the numbers they published,
   ours are three full runs on our own machine with the same model, prompt, hidden tests and
   limit. Our no-memory row lands close to theirs, which is the check that the setup matches.
@@ -397,6 +450,12 @@ network, in a throwaway folder.
 4. **Never delete.** Supersede with a label, an audit log and an undo.
 5. **A probe can prove life, never death.**
 6. **A queue nobody reads is a bug.** Settle it safely or do not raise it.
+
+## Contributing
+
+Yes, please. The most useful thing to send is a case it gets wrong: one line of JSON, no code
+needed. [CONTRIBUTING.md](CONTRIBUTING.md) says how, where help is needed most, and what a change
+has to respect.
 
 ## License
 

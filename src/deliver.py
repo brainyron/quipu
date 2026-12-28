@@ -38,6 +38,7 @@ PICKER_ON = os.path.join(STATE_ROOT, "picker.on")
 
 FILE_NOTES_PER_SESSION = 4
 COMMITS_PER_SESSION = 3
+MORE_THAN_A_LINE = 260       # a note this short was already said in full
 # Names that exist in every project: only a matching folder makes them a match.
 COMMON = {
     "package.json", "index.ts", "index.tsx", "index.js", "index.mjs", "index.html",
@@ -85,10 +86,31 @@ def start_turn(session_id, prompt):
     return turn
 
 
-def shown_as_lines(session_id, rels):
-    """Memories this message already got as one line, which a pick may still deliver whole."""
+def shown_as_lines(session_id, rels, whole=()):
+    """Memories this message already got as one line, which a pick may still deliver whole.
+    `whole` are the ones to bring whole without a picker, once a file is opened."""
     path = _path(session_id, "turn")
-    _write(path, dict(_read(path), lines=list(rels)))
+    _write(path, dict(_read(path), lines=list(rels), whole=list(whole)))
+
+
+def whole_notes(session_id, turn):
+    """The best notes of this message in full, once, now that work on a file has started.
+
+    One line per note was all an install without the picker ever said, and one line loses
+    the exception. On 33 bugs decided in an earlier conversation (2026-12-28) the right
+    note was first for 28 and in the first two for all 33: the search was never the problem.
+    """
+    held = turn.get("whole") or []
+    if not held:
+        return []
+    _write(_path(session_id, "turn"), dict(turn, whole=[]))
+    import picker                     # only now: this file runs after every tool call
+    out = []
+    for rel in held:
+        text = picker.whole(rel, "")
+        if len(text) > MORE_THAN_A_LINE:
+            out.append((rel, "- **%s** (%s): %s" % (os.path.basename(rel)[:-3], picker.origin(rel), text)))
+    return out
 
 
 def park(session_id, turn, hits):
@@ -119,6 +141,12 @@ PICKED = ("Decisions from earlier sessions on this project, picked for this exac
           "was never built. If a line governs the code you are changing, your change has to meet it, "
           "exact values and exceptions included. Check every line before you finish, and tell the user "
           "about any you did not follow.")
+
+
+WHOLE = ("The full text of the notes above that match this task best. They were written in earlier "
+         "sessions. If one is about something else, ignore it. If one governs what you are changing, "
+         "your change has to meet it, exact values and exceptions included. Code that does not do this "
+         "yet is not proof that the note is old.")
 
 
 def seen_in(session_id):
@@ -238,7 +266,7 @@ def after_tool(session_id, tool, args, cwd=""):
     seen = seen_in(session_id)
     con = connect()
     try:
-        lines, rels, why, from_git = [], [], "", ""
+        lines, rels, why, from_git, whole = [], [], "", "", []
         if picked:
             picks = _read(picks_path)
             try:
@@ -255,6 +283,7 @@ def after_tool(session_id, tool, args, cwd=""):
                         lines.append("- **%s** (%s)%s: %s" % (p["title"], p.get("origin") or "`%s`" % p["rel"],
                                                                flagged(con, p["rel"]), p["text"]))
         if not lines and paths:
+            whole = [] if picked else whole_notes(session_id, turn)
             touched = _read(_path(session_id, "files"))
             new = [p for p in paths if p not in touched.get("paths", [])]
             if new:
@@ -283,6 +312,10 @@ def after_tool(session_id, tool, args, cwd=""):
                 touched = {"paths": (touched.get("paths", []) + new)[-400:],
                            "shown": touched.get("shown", 0) + bool(hit), "commits": told}
                 _write(_path(session_id, "files"), touched)
+        if whole:
+            why = why or "whole: " + turn.get("ask", "")
+            rels += [rel for rel, _line in whole if rel not in rels]
+            lines = [line for _rel, line in whole] + lines
         if from_git and not lines:
             return "<recalled-memory>\n%s\n\n%s\n</recalled-memory>" % (FROM_GIT, inert(from_git))
         if not lines:
@@ -295,4 +328,4 @@ def after_tool(session_id, tool, args, cwd=""):
     if from_git:
         text += "\n\n%s\n\n%s" % (FROM_GIT, from_git)
     return '<recalled-memory id="%s">\n%s\n\n%s\n</recalled-memory>' % (
-        nonce, PICKED if why.startswith("picked") else INTRO, text)
+        nonce, PICKED if why.startswith("picked") else WHOLE if whole else INTRO, text)

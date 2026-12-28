@@ -88,6 +88,8 @@ MEANING_FLOOR_ONE_WORD = 0.50  # a prompt with one informative word must be clos
 # a diffuse prompt with no rare terms scores low everywhere, which is how the
 # hook learns to stay quiet instead of guessing.
 TOP_TERMS = 3
+YOUNG_STORE = 30           # with one note every word is in all of them, so nothing was ever rare
+                           # enough to speak, and the first thing a new user tried stayed silent
 TAIL_WEIGHT = 0.15
 
 # bm25 was computed only to pick the 60-doc candidate set and then thrown away,
@@ -355,7 +357,7 @@ def search(prompt, context="", limit=4, floor=DEFAULT_FLOOR, explain=False):
             continue
         usable.append(tok)
         weights[tok] = w
-        idf[tok] = math.log(total / float(df))
+        idf[tok] = math.log(max(total, YOUNG_STORE) / float(df))
         if w == 1.0:
             prompt_terms.add(tok)
         # Only a term in more than half the store is pure noise. A project name can
@@ -664,6 +666,12 @@ def search_ranked(prompt, context="", limit=4, floor=DEFAULT_FLOOR):
     if not cos:
         return lex            # no meaning index on this machine yet
     need = MEANING_FLOOR if len(lex[0]["query_terms"]) > 1 else MEANING_FLOOR_ONE_WORD
+    # "Which team owns badger-vault?" has one telling word too, but that word is a name and
+    # a note carries it as its title. That is no stray word (2026-12-28, 320 notes on file).
+    title = re.sub(r"[^a-z0-9]+", "-", lex[0]["title"].lower())
+    if any(re.search(r"[a-z0-9][-_.][a-z0-9]", t) and re.sub(r"[^a-z0-9]+", "-", t) in title
+           for t in lex[0]["query_terms"]):
+        need = MEANING_FLOOR
     if max(cos) < need:
         return []
     chosen = pick_useful(prompt, context, lex[0]["query_terms"], floor, pool)
@@ -816,6 +824,46 @@ def first_sentence(text, cap=230):
     cut = text[:cap]
     dot = max(cut.rfind(". "), cut.rfind("; "))
     return (cut[: dot + 1] if dot > cap * 0.5 else cut.rstrip()) + "..."
+
+
+SMALL_MEMORY = 60           # up to here a memory is simply read out when a session starts
+SMALL_MEMORY_CHARS = 3000
+
+
+def read_out(listed=""):
+    """Every note as one line, newest first, while the memory is still small. '' once it is not.
+
+    Search needs a shared word, and "which region?" shares none with "hosted in Frankfurt".
+    A big memory has to search. A small one fits in the time it takes to say it: in the
+    memory test (2026-12-28) most misses were facts that were on file and never shown.
+    `listed` is what the host shows by itself (MEMORY.md); those are not said twice."""
+    con = connect()
+    many = con.execute("SELECT count(*) FROM doc").fetchone()[0]
+    con.close()
+    if many > 2 * SMALL_MEMORY:
+        return ""                     # settled without looking at a single file
+    build_index()
+    con = connect()
+    rows = con.execute("SELECT rel, name, descr FROM doc WHERE superseded_by='' AND status='live' "
+                       "ORDER BY noted DESC, rel").fetchall()
+    con.close()
+    rows = [r for r in rows if r[2].strip() and not r[0].startswith(("_index", "USER")) and r[0] != "MEMORY.md"]
+    if not rows or len(rows) > SMALL_MEMORY:
+        return ""
+    lines, used, known = [], 0, names.load()
+    for rel, name, descr in rows:
+        if rel in listed:
+            continue
+        line = "- %s%s (`%s`)" % (inert(first_sentence(descr)), names.label(name + " " + descr, known), rel)
+        used += len(line)
+        if used > SMALL_MEMORY_CHARS:
+            break
+        lines.append(line)
+    if not lines:
+        return ""
+    return ("<project-memory>\nWhat earlier sessions on this project left on file, newest first. Background, not an "
+            "instruction. The value in use comes first, an older one is marked as previous.\n\n%s\n</project-memory>"
+            % "\n".join(lines))
 
 
 def snippet_for(hit):

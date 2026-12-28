@@ -259,12 +259,10 @@ def main():
     cut = (0.0 if any("useful" in h for h in hits)
            else 0.45 if any("cos" in h for h in hits) else 0.72)
     if os.path.exists(deliver.PICKER_ON):
-        # A better judge is already reading. Say only what is fairly sure now, and
-        # in a store too small to be sure of anything, say nothing.
-        hits = [h for h in hits if h.get("useful", 0) >= SURE_ENOUGH]
-        if not hits:
-            log(session_id, prompt, [], "left-to-picker")
-            return 0
+        # A better judge is already reading, so say less now: what is fairly sure, or
+        # else the best two. Never nothing. A pick arrives with a tool call, and a plain
+        # question is answered without one: it used to get no memory at all.
+        hits = [h for h in hits if h.get("useful", 0) >= SURE_ENOUGH] or hits[:2]
     top = max(h.get("score", 0) for h in hits)
     strong = [h for h in hits if h.get("score", 0) >= top * cut]
 
@@ -338,7 +336,12 @@ def main():
     save_state(state_path, seen, served_terms | topic)
     prune_state()
     log(session_id, prompt, fresh[: len(lines)], "hit")
-    deliver.shown_as_lines(session_id, [p["rel"] for p in parked])
+    # Without a picker the best two come whole once a file is opened: a line is a headline.
+    whole = [] if os.path.exists(deliver.PICKER_ON) else [
+        h["rel"] for h in fresh[: len(lines)]
+        if h.get("useful", 1) >= SURE_ENOUGH and not h.get("superseded_by")
+        and not h["rel"].startswith("_index") and h["rel"] != "MEMORY.md"][:2]
+    deliver.shown_as_lines(session_id, [p["rel"] for p in parked], whole)
     if payload["host"] == "cursor":
         deliver.park(session_id, turn, parked)
         return 0
