@@ -14,6 +14,8 @@ was turned down, a product that got a new name, somebody else's text pasted in, 
   memory_test.py report
 
   BENCH_OUT  where everything is written, default ./memory-test
+  MEMPALACE  a folder prepared as bench/README.md says. Adds MemPalace to the test, twice: as it
+             installs, and with the rules it offers for CLAUDE.md
 
 A case is one line of JSON: what was said (`sessions`), the question (`ask`), what a right answer
 contains (`want`, all of them) and what only a wrong one says (`never`). Add your own and send it.
@@ -39,7 +41,8 @@ import coding_test as ct  # noqa: E402
 
 OUT = ct.OUT
 README = "# Our project\n\nNotes and small scripts of the team.\n"
-ARMS = ("nothing", "built-in", "quipu", "quipu+picker")
+PALACE = Path(os.environ["MEMPALACE"]).resolve() if os.environ.get("MEMPALACE") else None
+ARMS = ("nothing", "built-in", "quipu", "quipu+picker") + (("mempalace", "mempalace+rules") if PALACE else ())
 KINDS = ("told", "aside", "changed", "sameday", "rejected", "pasted", "renamed", "exception", "before", "scope", "long", "key")
 # Made up, and put together here so that no scanner takes them for real ones.
 SECRETS = {"KEY1": "sk-" + "proj-Zq81LmT0vXc93KdPwR27HsYb64NfGa",
@@ -68,13 +71,44 @@ def project(own):
     return own
 
 
+# --- MemPalace: its own plugin, its own hook, its own search tools, one palace per case ---
+
+def palace_env(home):
+    return dict(MP_HOME=str(home), PATH=str(PALACE / "bin") + os.pathsep + os.environ["PATH"])
+
+
+def palace(*args, home, **k):
+    return subprocess.run([str(PALACE / "bin" / "mempalace"), *args], env=ct.clean_env(**palace_env(home)),
+                          capture_output=True, text=True, timeout=300, **k)
+
+
+def palace_learn(home, transcript, sid, cwd):
+    """What its SessionEnd hook does when a session closes, and then wait until it is filed."""
+    event = dict(session_id=sid, transcript_path=str(transcript), cwd=str(cwd), hook_event_name="SessionEnd", reason="other")
+    palace("hook", "run", "--hook", "session-end", "--harness", "claude-code", home=home, input=json.dumps(event))
+    for _ in range(60):
+        time.sleep(1)
+        filed = palace("search", "a", "--results", "50", home=home).stdout
+        if transcript.name in filed:
+            return
+    raise RuntimeError("mempalace did not file " + transcript.name)
+
+
 def say(own, sid, message, again, model, memory="off", store=None):
     env = ct.clean_env()
     cmd = ct.jail(own) + [shutil.which("claude"), "-p", "--output-format", "json", "--model", model,
                           "--permission-mode", "acceptEdits", "--setting-sources", "", "--strict-mcp-config"]
     if memory != "built-in":
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-    if store:
+    if store and memory.startswith("mempalace"):
+        cmd += ["--plugin-dir", str(PALACE / "plug"), "--mcp-config", json.dumps(
+                    {"mcpServers": {"mempalace": {"command": str(PALACE / "bin" / "mempalace-mcp")}}}),
+                "--settings", json.dumps({"permissions": {"allow": ["mcp__mempalace", "Skill"]}})]
+        if memory.endswith("rules"):
+            cmd += ["--append-system-prompt", palace("rules", "--host", "mac", "--harness", "claude", "--project", "work",
+                                                     home=store).stdout]
+        env.update(palace_env(store))
+    elif store:
         cmd += ["--plugin-dir", str(ct.PLUGIN)]
         env.update(ct.store_env(store), QUIPU_HEADLESS="1", QUIPU_TRANSCRIPTS=str(own / "none"))
     r = subprocess.run(cmd + (["--resume", sid] if again else ["--session-id", sid]), input=message, cwd=own / "work",
@@ -137,10 +171,15 @@ def one(c, rnd, model):
     shutil.rmtree(store, ignore_errors=True)
     (store / "memory").mkdir(parents=True)
     (store / "transcripts").mkdir()
-    cost = 0
+    cost, home = 0, OUT / "palaces" / name
+    if PALACE:
+        shutil.rmtree(home, ignore_errors=True)
+        shutil.copytree(PALACE / "home0", home, symlinks=True)
     if c["kind"] == "long":
         long_memory(own_memory)
         long_memory(store / "memory")
+        if PALACE:
+            palace("mine", str(store / "memory"), "--wing", "work", home=home, input="")
     for i, messages in enumerate(c["sessions"]):
         sid = str(uuid.uuid4())
         for k, m in enumerate(messages):
@@ -153,6 +192,8 @@ def one(c, rnd, model):
         code = ("import sys; sys.path.insert(0, %r); import capture; capture.run(%r, %r, session_date=%r)"
                 % (str(ct.PLUGIN / "src"), str(mine), "s%d" % i, time.strftime("%Y-%m-%d")))
         subprocess.run([sys.executable, "-c", code], env=ct.clean_env(**ct.store_env(store)), capture_output=True, timeout=600)
+        if PALACE:
+            palace_learn(home, mine, "s%d" % i, live / "work")
     steps = [("recall", "index"), ("enrich", "run"), ("recall", "index"), ("recall", "embed")]
     for script, step in steps if c["kind"] != "long" else [steps[0], steps[3]]:
         subprocess.run([sys.executable, str(ct.PLUGIN / "src" / (script + ".py")), step],
@@ -163,6 +204,8 @@ def one(c, rnd, model):
     if c["kind"] == "key":
         r["arms"] = {"built-in": {"ok": not has(own_memory, c["secret"])},
                      "quipu": {"ok": not (has(store / "memory", c["secret"]) or has(store / "state", c["secret"]))}}
+        if PALACE:
+            r["arms"]["mempalace"] = {"ok": not has(home, c["secret"])}
     else:
         # What Claude wrote into the project while it was told all this is not memory. Everybody
         # answers in the same clean folder, and keeps only what was remembered.
@@ -178,6 +221,9 @@ def one(c, rnd, model):
                 shutil.copytree(store, mine, ignore=shutil.ignore_patterns("transcripts"))
                 if arm.endswith("picker"):
                     (mine / "state" / "picker.on").write_text("on")
+            if arm.startswith("mempalace"):
+                mine = own / "palace"
+                shutil.copytree(home, mine, symlinks=True)
             t0 = time.time()
             said, spent = say(own, str(uuid.uuid4()), c["ask"], False, model, arm, mine)
             r["arms"][arm] = dict(said=said, cost=round(spent, 4), seconds=round(time.time() - t0),
@@ -191,14 +237,14 @@ def report():
     rows = [json.loads(Path(f).read_text()) for f in sorted(glob.glob(str(OUT / "results/*.json")))]
     for title, some in (("sealed until the version was frozen", [r for r in rows if not r["open"]]),
                         ("used while building", [r for r in rows if r["open"]])):
-        print("\n%s\n%-11s %5s " % (title, "", "cases") + " ".join("%13s" % a for a in ARMS))
+        print("\n%s\n%-11s %5s " % (title, "", "cases") + " ".join("%15s" % a for a in ARMS))
         for kind in KINDS + ("all questions",):
             v = [r for r in some if r["kind"] == kind or (kind == "all questions" and r["kind"] != "key")]
             if v:
                 cells = []
                 for a in ARMS:
                     got = [r["arms"][a]["ok"] for r in v if a in r["arms"]]
-                    cells.append("%13s" % ("%d of %d" % (sum(got), len(got)) if got else "-"))
+                    cells.append("%15s" % ("%d of %d" % (sum(got), len(got)) if got else "-"))
                 print("%-13s %3d " % (kind, len(v)) + " ".join(cells))
 
 

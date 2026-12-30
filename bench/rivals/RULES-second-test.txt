@@ -1,0 +1,6 @@
+Written 2026-12-28, before any result of this second test exists.
+One memory instead of thirty: per round, every conversation of all 30 cases goes into ONE memory, in the order they were typed.
+Then the same 30 questions, each in a new session, each on its own copy of that memory (Hindsight: one bank, nothing written back while asking).
+Same transcripts, same model, same check as the first test. Three rounds, 90 answers per tool.
+Tools: Quipu 1.6.0 as installed, Quipu with its command approved, MemPalace as installed, claude-mem, Hindsight. Search tools of the rivals approved beforehand.
+Nothing is tuned on it. Every score is reported, whoever wins.

@@ -8,9 +8,11 @@ with [its own memory](#what-is-still-known-in-a-new-session) and 6 with none. We
 questions, and they are all in this repository.
 
 On a public test of 61 bugs whose right fix was decided earlier, Claude Code had to be corrected
-**0.84 times per bug with nothing saved and 0.08 with Quipu and its [picker](#the-picker) on**, or 0.42 with
-the picker off, which is how it installs. It also beat
-[Claude Code's own memory](#on-61-bugs) there. Both tests and the code to repeat them are here.
+**0.79 times per bug with nothing saved and 0.08 with [Quipu as installed](#on-61-bugs)**.
+
+We also ran Quipu [next to Hindsight, MemPalace and claude-mem](#next-to-the-big-three) on
+everyday questions. **Hindsight won, with every answer right.** In one shared memory Quipu came level with the
+other two and answered fastest; in small separate memories it came last of the four. All answers and the code are here.
 
 Works in Claude Code and Codex, and in Cursor as a beta.
 
@@ -55,9 +57,10 @@ tested against it, but not yet inside Cursor itself. If something is off, please
 
 All three share one memory per project: decide it in one, the others know.
 
-**Turn on the picker.** It takes the result above from 0.42 to 0.08, and it is off until you
-say so, because it makes one small model call per message. Ask your agent to "run Quipu's
-`mem picker on`". [What it costs](#the-picker).
+**The picker is optional.** It chooses notes with one small model call per message, and it is off
+until you say so. In version 1.4 it made a large difference on the 61 bugs, in 1.6 it made none, because
+the best two notes now arrive whole without it. It may still help when you have many hundreds
+of notes. [What it does and costs](#the-picker).
 
 **Start with a memory instead of an empty one.** Your old sessions are already on your
 disk. Ask Claude to "run Quipu's `mem past 10`" in your project and it learns from the
@@ -107,8 +110,9 @@ The big ones all have a Claude Code plugin now, so the difference is what comes 
 | other agents | Codex, Cursor (beta) | yes, many | yes | yes, many |
 
 From their own repositories, December 2026. They have far more users, and they work in
-more places. If you want plain files, no service, no account, and the best published
-result we know of on that test, this is for you.
+more places. If you want the best answers to everyday questions and do not mind a server, take
+[Hindsight](#next-to-the-big-three). If you want plain files, no service, no account and quick
+answers, this is for you.
 
 ## The picker
 
@@ -211,8 +215,8 @@ in the background  index, enrich, resolve contradictions, check claims are still
 
 ## Results
 
-Three tests: what is still known in a new session, 61 bugs whose fix was decided earlier, and a
-public benchmark for facts that change. All three can be run again from [`bench/`](bench/README.md).
+Four tests: what is still known in a new session, the same next to three other memories, 61 bugs
+whose fix was decided earlier, and a public benchmark for facts that change. All can be run again from [`bench/`](bench/README.md).
 
 ### What is still known in a new session
 
@@ -253,6 +257,43 @@ Read it honestly:
 
 Claude Sonnet 5.6, December 2026. Every answer: [`results/memory_test.json`](bench/results/memory_test.json).
 
+### Next to the big three
+
+30 new questions of the same kinds, written by a model that knew none of the tools, frozen before
+the first run, asked in three rounds. Claude Sonnet 5.6 answers in a new session, plain code checks.
+
+| right answers of 90 | small memories, one per case | all 43 conversations in one memory | typical time |
+| --- | --- | --- | --- |
+| **[Hindsight](https://github.com/hindsightai/hindsight) 1.4.1** | **90** | **90** | about 20 s |
+| MemPalace 3.12.1 | 89 | 86 | 6 s |
+| [claude-mem](https://github.com/thedotmack/claude-mem) 18.0.1 | 87 | 87 | 3 to 7 s |
+| Quipu 1.6.0, its command approved, past sessions searchable | 83 | 87 | **3 s** |
+| Quipu 1.6.0, as installed | 79 | 87 | **3 s** |
+| Claude Code's own memory | 2 | not run | |
+| no memory | 0 | not run | |
+
+Read it honestly:
+
+- **Hindsight won, and we made this test.** It never missed. It runs its own server and database, and it
+  thinks about your question before the first answer, which is where the 20 seconds go.
+- **Where Quipu failed:** a detail said in passing was never saved, the old value was gone after a
+  change, or the reason for a "no" was lost. As installed, some more were lost because nobody was
+  there to approve its search command.
+- **In one memory the four are close.** It is 30 questions asked three times, not 90 questions. A
+  difference of three or four can be chance.
+- **The rivals' search tools were approved beforehand.** The Quipu row with approval was added after we
+  had seen the first misses, because the first setup had left out its index of past sessions.
+- **Not the same model everywhere.** Hindsight wrote its notes with Sonnet 5.5, its default. Quipu and
+  claude-mem used Haiku. MemPalace uses no model.
+- **We changed settings to make a test possible:** Hindsight got 60 seconds for its answer instead of 15 and
+  5 seconds of silence as the end of a session instead of 10 minutes; its code survey was off. claude-mem
+  ran without internet, with its model calls passed to Claude Code.
+- **Short and small:** 43 brief conversations from one day, answers of a few words. mem0 was not tested.
+
+How each was set up, and what we got wrong on the way: [bench/](bench/README.md#next-to-other-memories).
+Every answer: [`results/memory_comparison.json`](bench/results/memory_comparison.json). If you make one of
+these and see a mistake in our setup, open an issue and we will run it again.
+
 ### On 61 bugs
 
 [sde-bench](https://github.com/vectorize-io/sde-bench) is 61 bugs where the obvious fix passes the
@@ -262,21 +303,24 @@ The score is how many times the agent has to be corrected per bug, 5 at most. Lo
 
 | corrections per bug | all 61 | from commits (28) | from conversations (27) | from corrected conversations (6) | the 47 never seen |
 | --- | --- | --- | --- | --- | --- |
-| Claude Code, no memory | 0.84 | 0.17 | 1.42 | 1.33 | 0.82 |
+| Claude Code, no memory | 0.79 | 0.18 | 1.33 | 1.22 | 0.79 |
 | no memory, as published | 0.85 to 0.92 | | | | |
 | Hindsight, as published | 0.36 to 0.39 | | | | |
 | Hindsight, its newest version, as published | 0.26 | 0.29 | 0.22 | 0.33 | |
-| Quipu, picker off (as installed) | 0.42 | 0.04 | 0.75 | 0.72 | 0.35 |
-| **Quipu, picker on** | **0.08** | **0.05** | **0.10** | **0.17** | **0.04** |
+| **Quipu 1.6.0, as installed** | **0.08** | **0.02** | **0.12** | **0.11** | **0.04** |
+| Quipu 1.6.0, picker on | 0.08 | 0.04 | 0.12 | 0.11 | 0.04 |
 
-Fixed right the first time: 40% without memory, 64% with the picker off, 92% with it on. With
-it on, one bug took 29 seconds instead of 72, and $0.15 of model use instead of $0.36, because an agent that knows the
-answer does not go looking for it. Claude Sonnet 5, three runs of everything, 549 in all, measured on version 1.4.
+Fixed right the first time: 40% without memory, 92% with Quipu. One bug took 30 seconds instead of
+74, and $0.16 of model use instead of $0.35, because an agent that knows the answer does not go looking
+for it. Claude Sonnet 5, three runs of everything, 549 in all.
+
+Version 1.4 scored 0.42 as installed and 0.08 with the picker, against 0.84 without memory. The makers changed
+the test a little in between, so compare within a version, not across.
 
 **Against Claude Code's own memory.** Claude Code can save notes by itself, and in the rows above
 it had nothing saved. So on the 33 bugs that came from conversations, we first let Claude have
 the conversation, message by message, with only its own memory on, and gave it the bug in a new
-session. One round each:
+session. One round each, on version 1.4:
 
 | corrections per bug, 33 conversation bugs | | right first time |
 | --- | --- | --- |
@@ -291,18 +335,15 @@ for answering customers, it remembered in 4 of 5 tries, and Quipu in 5 of 5.
 
 Read it honestly:
 
-- **It is a result of version 1.4.** 1.6.0 changed how notes are saved and shown, above all with
-  the picker off, and has not been through this test yet.
 - **It was made by the people behind Hindsight.** Their rows are the numbers they published,
   ours are three full runs on our own machine with the same model, prompt, hidden tests and
-  limit. Our no-memory row lands close to theirs, which is the check that the setup matches.
+  limit. We did not run any other memory on it ourselves. Our no-memory row lands close to theirs, which is
+  the check that the setup matches.
 - **We tuned on 14 of the 61 bugs** and froze the version before the other 47 were opened.
   Both numbers are above.
 - **One bug got worse with memory.** Its old commit message says "case-insensitive" and the
   hidden test wants the opposite. Quipu repeated the message, and the agent believed it.
-- **It moves a little between runs:** 0.07, 0.08 and 0.10, against 0.85, 0.80 and 0.85.
-- **The picker matters.** Without it Quipu shows one line per note, and one line misses the
-  exception that the hidden test is about. For what was decided in a commit it makes no difference.
+- **It moves a little between runs:** 0.08, 0.07 and 0.08, against 0.87, 0.75 and 0.75.
 - **It is one kind of work:** small repositories, bugs planted for the test, one at a time, and the answer is always
   somewhere in the past. Real days are messier. The next section is ours.
 

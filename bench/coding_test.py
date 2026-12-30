@@ -8,7 +8,7 @@ commit message or in a past conversation. The score is how many times the agent 
 corrected, 5 at most. Lower is better.
 
   coding_test.py learn             give Quipu the past sessions, once
-  coding_test.py run               both arms, three times, then the table
+  coding_test.py run               every arm, three times, then the table
   coding_test.py report            the table again
 
 Prompt, hidden tests, feedback and the cap are those of the official runner. The arm without
@@ -180,7 +180,7 @@ def ask(own, arm, sid, message, again, model):
                        "--permission-mode", "acceptEdits", "--model", model, "--setting-sources", "",
                        "--strict-mcp-config", "--settings", json.dumps({"permissions": {"allow": [
                            "Bash", "Edit", "Write", "Read", "Glob", "Grep"]}})]
-    if arm == "quipu":
+    if arm.startswith("quipu"):
         cmd += ["--plugin-dir", str(PLUGIN)]
         env.update(store_env(own / "store"), QUIPU_HEADLESS="1", QUIPU_TRANSCRIPTS=str(own / "store"))
     r = subprocess.run(cmd + (["--resume", sid] if again else ["--session-id", sid]), input=message,
@@ -199,8 +199,10 @@ def one(t, arm, rep, model):
     shutil.rmtree(own, ignore_errors=True)
     own.mkdir(parents=True)
     build(t, own / "work")
-    if arm == "quipu":
+    if arm.startswith("quipu"):
         shutil.copytree(OUT / "stores" / t["dir"], own / "store")
+        if arm == "quipu-picker-off":
+            (own / "store" / "state" / "picker.on").unlink()
     else:
         for i, c in enumerate(chats(t), 1):
             (own / "project-history").mkdir(exist_ok=True)
@@ -221,7 +223,7 @@ def one(t, arm, rep, model):
     res.write_text(json.dumps(r))
     for d in ("work", "store"):
         shutil.rmtree(own / d, ignore_errors=True)
-    print("%-32s %-6s %d  corrections %d" % (t["dir"], arm, rep, n), flush=True)
+    print("%-32s %-17s %d  corrections %d" % (t["dir"], arm, rep, n), flush=True)
     return r
 
 
@@ -229,12 +231,12 @@ def report():
     rows = [json.loads(Path(f).read_text()) for f in glob.glob(str(OUT / "runs/*/result.json"))]
     mean = lambda xs: "%.2f" % (sum(xs) / len(xs)) if xs else "-"  # noqa: E731
     for title, some in (("all bugs", rows), ("bugs never seen while tuning", [r for r in rows if r["unseen"]])):
-        print("\n%s\n%-8s %6s %8s %13s %13s %9s %8s %8s" % (
+        print("\n%s\n%-17s %6s %8s %13s %13s %9s %8s %8s" % (
             title, "", "all", "history", "conversation", "changed rule", "first try", "$ a bug", "seconds"))
-        for arm in ("none", "quipu"):
+        for arm in ("none", "quipu-picker-off", "quipu"):
             v = [r for r in some if r["arm"] == arm]
             if v:
-                print("%-8s %6s %8s %13s %13s %8.0f%% %8s %8s" % (
+                print("%-17s %6s %8s %13s %13s %8.0f%% %8s %8s" % (
                     arm, mean([r["corrections"] for r in v]),
                     *[mean([r["corrections"] for r in v if r["source"] == s]) for s in SOURCES],
                     100 * sum(r["corrections"] == 0 for r in v) / len(v),
@@ -246,6 +248,7 @@ def main():
     p.add_argument("what", choices=["learn", "run", "report"])
     p.add_argument("--only", default="", help="task folders, comma separated")
     p.add_argument("--reps", type=int, default=3)
+    p.add_argument("--arms", default="none,quipu-picker-off,quipu", help="quipu alone has the picker on, as in the published rows")
     p.add_argument("--model", default="claude-sonnet-5")
     p.add_argument("-j", type=int, default=4)
     a = p.parse_args()
@@ -253,7 +256,7 @@ def main():
         return learn()
     if a.what == "run":
         jobs = [(t, arm, rep, a.model) for rep in range(1, a.reps + 1) for t in tasks()
-                if not a.only or t["dir"] in a.only.split(",") for arm in ("none", "quipu")]
+                if not a.only or t["dir"] in a.only.split(",") for arm in a.arms.split(",")]
         with ThreadPoolExecutor(a.j) as ex:
             list(ex.map(lambda j: one(*j), jobs))
     report()

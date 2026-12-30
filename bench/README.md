@@ -1,6 +1,6 @@
 # Benchmarks
 
-Three tests: what is still known in a new session (ours), bugs whose answer was decided earlier
+Four tests: what is still known in a new session (ours), the same next to other memories, bugs whose answer was decided earlier
 (sde-bench), and facts that change over time (MemConflict).
 
 ## What is still known in a new session
@@ -10,7 +10,7 @@ Three tests: what is still known in a new session (ours), bugs whose answer was 
 [`results/memory_test.json`](results/memory_test.json). It needs Claude Code and nothing else.
 
 ```bash
-python3 memory_test.py run                # all 84 cases, about 10 minutes at -j 5
+python3 memory_test.py run                # all 114 cases, about 14 minutes at -j 5
 python3 memory_test.py run --only changed # one kind
 ```
 
@@ -26,19 +26,50 @@ python3 memory_test.py run --only changed # one kind
   whatever else is in the line.
 - **Open and sealed.** Cases with `"open": true` may be used while building. The published run used
   the 36 whose number is 5, 6 or 7, sealed at the time: written before the run and run on a frozen
-  version. They have been read for faults since, so all 84 are open now, and the next measured
-  version gets new sealed ones.
+  version. They have been read for faults since, and so have the 30
+  numbered 8, 9 and 10, written later for a comparison. All 114 are open now, and the next
+  measured version gets new sealed ones.
+
+- **MemPalace next to it.** Set `MEMPALACE` to a folder with `bin/mempalace` and `bin/mempalace-mcp`
+  (small wrappers that start the real programs with `$MP_HOME` as their home), `plug` (its Claude Code
+  plugin) and `home0` (a new, empty palace). Every case gets its own copy of `home0`. Its search
+  tools are approved beforehand, because nobody is there to approve them.
+
+## Next to other memories
+
+30 cases (numbers 8, 9 and 10), three rounds, 28 December 2026. Every answer:
+[`results/memory_comparison.json`](results/memory_comparison.json), `first` for one small memory per case and
+`one_memory` for all 43 conversations of a round together. The scripts are in [`rivals/`](rivals/), as they ran
+on our machine: they show what was done and need their folders changed to run on yours.
+
+- **The same conversations for all.** They were held once in real Claude Code sessions, and every tool
+  read those transcripts through its own way in.
+- **MemPalace 3.12.1:** `mine` with its default local search model, its plugin and search tools on.
+- **claude-mem 18.0.1:** its hooks and worker, one conversation after the other, in a sandbox without
+  internet. Its model calls were answered by `claude -p` with Haiku. 3 of 129 conversations of the second test got no summary.
+  One of its answers held the right number but began with "I don't know", which our check counts as wrong.
+- **Hindsight 1.4.1:** its own server and database, its Claude Code plugin, its default model for a Claude
+  plan (Sonnet 5.5). The prompt hook got 60 seconds instead of 15, the code survey was off, a session counted
+  as over after 5 seconds. Its hourly pages were not refreshed. Its server's model use is not in the costs.
+- **Quipu 1.6.0:** unchanged. `quipu` is as installed. `quipu-approved` has its `mem` command approved and
+  its past sessions indexed, which its own session-end step does. That row was added after the first misses were seen.
+
+What we got wrong and ran again: transcripts with the same file name, which Quipu took for one session; a
+check for "filed yet" that saw only 50 of MemPalace's entries; and a folder where Hindsight remembers what it
+already sent, which left its second memory empty and gave 0 of 90. Before any question is asked, check that
+every conversation arrived.
 
 ## sde-bench: 61 bugs
 
-[`coding_test.py`](coding_test.py) runs it. Every run's result: [`results/coding_test.json`](results/coding_test.json).
+[`coding_test.py`](coding_test.py) runs it. Every run's result: [`results/coding_test_1_6.json`](results/coding_test_1_6.json), and for
+version 1.4 [`results/coding_test.json`](results/coding_test.json).
 
 ```bash
 git clone https://github.com/vectorize-io/sde-bench
 git clone https://github.com/mahmoud/boltons
 export SDEBENCH=$PWD/sde-bench/sdebench BOLTONS=$PWD/boltons BENCH_PY=/path/to/python3.11   # with pytest
 python3 coding_test.py learn     # about 5 minutes, small model calls
-python3 coding_test.py run       # 366 agent runs, about 45 minutes at -j 6
+python3 coding_test.py run       # 549 agent runs: no memory, as installed, picker on
 ```
 
 - **What each arm gets.** Without memory: the repository with its git history, and the past
@@ -50,8 +81,8 @@ python3 coding_test.py run       # 366 agent runs, about 45 minutes at -j 6
 - **Tuning.** 14 bugs from six families were used while building. The version was frozen before
   the other 47 were run. `report` prints both.
 - **Hindsight's rows** are the numbers its authors published for the same model, not a run of ours.
-- **Measured on the version tagged 1.4.0**, with the picker on, and again with it off (`quipu-picker-off` in the
-  results file). The picker-off runs were added later the same day, same version, same setup.
+- **Measured on 1.6.0**, as installed (`quipu-picker-off`) and with the picker on (`quipu`). The 1.4 file has the
+  same arms. The makers updated the test on 18 December, between the two.
 - **Claude Code's own memory** (`claude-built-in-memory`, 33 conversation bugs, one round). Claude got
   only the user's side of each conversation, one message at a time, and answered for itself. Then the
   code was reset and a new session got the bug. Quipu learned from the full recorded conversations,
